@@ -1,0 +1,177 @@
+{
+  "preset": "default",
+  "index": {
+    "respect_gitignore": true,
+    "include_roots": [],
+    "exclude_dirs": [
+      ".git",
+      ".hg",
+      ".svn",
+      ".venv",
+      "venv",
+      "env",
+      "node_modules",
+      "__pycache__",
+      ".pytest_cache",
+      ".mypy_cache",
+      ".ruff_cache",
+      ".tox",
+      ".nox",
+      "dist",
+      "build",
+      "target",
+      "out",
+      ".next",
+      ".nuxt",
+      ".turbo",
+      ".cache",
+      ".project-brain",
+      "coverage"
+    ],
+    "extensions": [
+      ".py",
+      ".js",
+      ".mjs",
+      ".cjs",
+      ".ts",
+      ".tsx",
+      ".jsx",
+      ".html",
+      ".vue",
+      ".cs",
+      ".go",
+      ".rs",
+      ".md",
+      ".json",
+      ".toml",
+      ".yaml",
+      ".yml"
+    ],
+    "max_file_kb": 512
+  },
+  "docs": {
+    "trusted_dot_roots": [
+      ".agents",
+      ".claude"
+    ],
+    "trusted_dot_subpaths": [
+      ".agents/skills",
+      ".claude/skills",
+      ".claude/rules"
+    ],
+    "constitution": [
+      "AGENTS.md",
+      "CLAUDE.md"
+    ],
+    "issue_globs": [
+      "docs/issues/**",
+      "ISSUES.md",
+      "**/ISSUES.md"
+    ],
+    "active_globs": [
+      "docs/**"
+    ],
+    "skill_globs": [
+      ".agents/skills/**/SKILL.md",
+      ".claude/skills/**/SKILL.md"
+    ],
+    "history_globs": [
+      "docs/archive/**",
+      "docs/history/**",
+      "docs/legacy/**",
+      "docs/deprecated/**",
+      "CHANGELOG.md"
+    ],
+    "planning_globs": [
+      "docs/plans/**",
+      "docs/proposals/**",
+      "docs/rfcs/**",
+      "docs/planning/**"
+    ],
+    "debug_globs": [
+      "docs/debug/**",
+      "docs/logs/**",
+      "docs/incidents/**"
+    ],
+    "active_tiers": [
+      "constitution",
+      "active_contract",
+      "issue_tracker",
+      "skill",
+      "module_readme"
+    ]
+  },
+  "contracts": {},
+  "guard": {
+    "scan_secrets": true,
+    "scan_personal_paths": true,
+    "personal_path_exempt_globs": [
+      "tests/**",
+      ".project-brain.json",
+      ".project-brain.local.json"
+    ],
+    "forbidden_paths": [
+      ".env",
+      ".env.*",
+      "*.pem",
+      "*.key",
+      "*.p12",
+      "*.pfx",
+      ".project-brain/**"
+    ],
+    "protected_files": [],
+    "custom_rules": [],
+    "max_file_kb": 1024,
+    "text_extensions": [
+      ".py",
+      ".js",
+      ".mjs",
+      ".cjs",
+      ".ts",
+      ".tsx",
+      ".jsx",
+      ".html",
+      ".vue",
+      ".cs",
+      ".go",
+      ".rs",
+      ".java",
+      ".kt",
+      ".swift",
+      ".c",
+      ".cpp",
+      ".h",
+      ".hpp",
+      ".json",
+      ".toml",
+      ".yaml",
+      ".yml",
+      ".md",
+      ".txt",
+      ".ini",
+      ".cfg",
+      ".sh",
+      ".bash",
+      ".zsh",
+      ".ps1",
+      ".env",
+      ".sql",
+      ".xml"
+    ]
+  },
+  "issues": {
+    "id_regex": "(?:ISSUE|BUG|TASK)-\\d+",
+    "closed_statuses": [
+      "closed",
+      "done",
+      "resolved",
+      "fixed",
+      "wontfix",
+      "已結案"
+    ]
+  },
+  "coordination": {
+    "claims_file": ".project-brain/claims.json",
+    "external_roster_file": ""
+  }
+}

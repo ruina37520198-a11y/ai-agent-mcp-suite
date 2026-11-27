@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="rt-csrf" content="__RT_CSRF__" />
+<title>AI Roundtable MCP</title>
+<style>
+  :root {
+    --bg: #0f131c;
+    --panel: #161c29;
+    --card: #1d2536;
+    --border: #2a3449;
+    --text: #e6edf7;
+    --muted: #8b9bb4;
+    --accent: #60a5fa;
+    --green: #34d399;
+    --amber: #f59e0b;
+    --purple: #a78bfa;
+    --rose: #fb7185;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    background: var(--bg); color: var(--text); height: 100vh; display: flex; flex-direction: column;
+  }
+  header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 12px 18px; background: var(--panel); border-bottom: 1px solid var(--border);
+  }
+  .brand { font-weight: 700; font-size: 16px; display: flex; align-items: center; gap: 10px; }
+  .pill { font-size: 12px; padding: 2px 8px; border-radius: 999px; background: #1e293b; color: var(--accent); border: 1px solid var(--border); }
+  .controls { display: flex; gap: 8px; align-items: center; }
+  select, input, textarea, button {
+    background: var(--card); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 6px 10px; font: inherit; font-size: 13px;
+  }
+  button { cursor: pointer; }
+  button.primary { background: #2563eb; border-color: #3b82f6; color: #fff; font-weight: 600; }
+  button.small { padding: 3px 8px; font-size: 11px; }
+  main { flex: 1; display: grid; grid-template-columns: 310px 1fr; min-height: 0; }
+  aside {
+    background: var(--panel); border-right: 1px solid var(--border);
+    padding: 14px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px;
+  }
+  h3 { margin: 0 0 8px 0; font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+  .session-item, .group-item {
+    background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+    padding: 10px; margin-bottom: 8px;
+  }
+  .session-item.paused { opacity: 0.55; }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .name { font-weight: 600; font-size: 13px; word-break: break-word; }
+  .duty { font-size: 12px; color: var(--muted); margin-top: 4px; line-height: 1.4; }
+  .tag { font-size: 10px; padding: 2px 6px; border-radius: 6px; font-weight: 600; }
+  .tag-Antigravity { background: rgba(96,165,250,0.18); color: var(--accent); }
+  .tag-Claude { background: rgba(245,158,11,0.18); color: var(--amber); }
+  .tag-Codex { background: rgba(52,211,153,0.18); color: var(--green); }
+  .tag-Hermes { background: rgba(167,139,250,0.18); color: var(--purple); }
+  .tag-router { background: rgba(251,113,133,0.2); color: var(--rose); }
+  .chat-col { display: flex; flex-direction: column; min-height: 0; }
+  .messages { flex: 1; overflow-y: auto; padding: 16px 20px; display: flex; flex-direction: column; gap: 10px; }
+  .msg {
+    background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+    padding: 12px 14px; max-width: 920px;
+  }
+  .msg.user { border-color: #3b82f6; background: #162238; }
+  .msg-head { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); margin-bottom: 6px; gap: 10px; }
+  .msg-body { white-space: pre-wrap; word-break: break-word; font-size: 13.5px; line-height: 1.55; }
+  .composer {
+    border-top: 1px solid var(--border); background: var(--panel); padding: 12px 18px;
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .composer-top { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .composer-bottom { display: flex; gap: 8px; }
+  .composer-bottom textarea { flex: 1; resize: vertical; min-height: 54px; }
+  .empty { font-size: 12px; color: var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span>AI Roundtable MCP</span>
+    <span class="pill" id="routerBadge">Main Router: -</span>
+  </div>
+  <div class="controls">
+    <label for="roomSelect" style="font-size:12px;color:var(--muted)">Room</label>
+    <select id="roomSelect"></select>
+    <button id="refreshBtn" type="button">Refresh</button>
+  </div>
+</header>
+<main>
+  <aside>
+    <div>
+      <h3>Sessions</h3>
+      <div id="sessionList"></div>
+    </div>
+    <div>
+      <h3>Groups</h3>
+      <div id="groupList"></div>
+    </div>
+  </aside>
+  <section class="chat-col">
+    <div class="messages" id="messages"></div>
+    <div class="composer">
+      <div class="composer-top">
+        <label style="font-size:12px;color:var(--muted)">Operator Target</label>
+        <select id="targetSelect"></select>
+        <span style="font-size:11px;color:var(--muted)">Direct operator message (User)</span>
+      </div>
+      <div class="composer-bottom">
+        <textarea id="msgInput" placeholder="Send a message as User (Ctrl+Enter to send)..."></textarea>
+        <button class="primary" id="sendBtn" type="button">Send</button>
+      </div>
+    </div>
+  </section>
+</main>
+<script nonce="__RT_NONCE__">
+const csrfToken = document.querySelector('meta[name="rt-csrf"]')?.content || '';
+let currentRoom = new URLSearchParams(location.search).get('room') || 'default';
+let lastMsgCount = -1;
+
+async function apiGet(url) {
+  const res = await fetch(url, { credentials: 'same-origin' });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || res.statusText);
+  return data;
+}
+
+async function apiPost(url, body) {
+  const res = await fetch(url, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Roundtable-Token': csrfToken,
+    },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || res.statusText);
+  return data;
+}
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = String(text);
+  return node;
+}
+
+async function refresh(forceScroll = false) {
+  const st = await apiGet(`/api/state?room=${encodeURIComponent(currentRoom)}`);
+  document.getElementById('routerBadge').textContent = `Main Router: ${st.main_router || 'Unset'}`;
+
+  const roomSel = document.getElementById('roomSelect');
+  const rooms = st.rooms || ['default'];
+  if (roomSel.options.length !== rooms.length || Array.from(roomSel.options).some((o, i) => o.value !== rooms[i])) {
+    roomSel.replaceChildren();
+    for (const r of rooms) {
+      const opt = el('option', '', r);
+      opt.value = r;
+      opt.selected = (r === st.room);
+      roomSel.appendChild(opt);
+    }
+  } else {
+    roomSel.value = st.room;
+  }
+
+  const sessBox = document.getElementById('sessionList');
+  sessBox.replaceChildren();
+  const sessions = Object.values(st.directory || {});
+  if (!sessions.length) {
+    sessBox.appendChild(el('div', 'empty', 'No sessions registered yet.'));
+  } else {
+    for (const s of sessions) {
+      const paused = s.standby_enabled === false;
+      const isRouter = !!s.is_router;
+      const plat = s.platform || 'Other';
+      const card = el('div', paused ? 'session-item paused' : 'session-item');
+
+      const topRow = el('div', 'row');
+      topRow.appendChild(el('span', 'name', s.name));
+      topRow.appendChild(el('span', `tag tag-${plat}`, plat));
+      card.appendChild(topRow);
+
+      card.appendChild(el('div', 'duty', s.duty || '-'));
+
+      const actRow = el('div', 'row');
+      actRow.style.marginTop = '8px';
+      if (isRouter) {
+        actRow.appendChild(el('span', 'tag tag-router', 'Main Router'));
+      } else {
+        const routerBtn = el('button', 'small', 'Set Router');
+        routerBtn.type = 'button';
+        routerBtn.addEventListener('click', () => setRouter(s.name));
+        actRow.appendChild(routerBtn);
+      }
+      const stBtn = el('button', 'small', paused ? 'Resume' : 'Pause');
+      stBtn.type = 'button';
+      stBtn.addEventListener('click', () => toggleStandby(s.name, paused));
+      actRow.appendChild(stBtn);
+      card.appendChild(actRow);
+      sessBox.appendChild(card);
+    }
+  }
+
+  const grpBox = document.getElementById('groupList');
+  grpBox.replaceChildren();
+  const groups = st.groups || [];
+  if (!groups.length) {
+    grpBox.appendChild(el('div', 'empty', 'No groups yet.'));
+  } else {
+    for (const g of groups) {
+      const item = el('div', 'group-item');
+      item.appendChild(el('div', 'name', g.name));
+      item.appendChild(el('div', 'duty', (g.members || []).join(', ')));
+      grpBox.appendChild(item);
+    }
+  }
+
+  const targetSel = document.getElementById('targetSelect');
+  const prevTarget = targetSel.value;
+  targetSel.replaceChildren();
+  const allOpt = el('option', '', 'ALL (Broadcast)');
+  allOpt.value = 'ALL';
+  targetSel.appendChild(allOpt);
+  for (const g of groups) {
+    const opt = el('option', '', `Group: ${g.name}`);
+    opt.value = `group:${g.id}`;
+    targetSel.appendChild(opt);
+  }
+  for (const s of sessions) {
+    if (s.standby_enabled !== false) {
+      const opt = el('option', '', `${s.name} (${s.platform})`);
+      opt.value = s.name;
+      targetSel.appendChild(opt);
+    }
+  }
+  if (prevTarget) targetSel.value = prevTarget;
+
+  const msgBox = document.getElementById('messages');
+  msgBox.replaceChildren();
+  const msgs = st.messages || [];
+  if (!msgs.length) {
+    msgBox.appendChild(el('div', 'empty', 'No messages in this room yet.'));
+  } else {
+    for (const m of msgs) {
+      const card = el('div', m.kind === 'user' ? 'msg user' : 'msg');
+      const head = el('div', 'msg-head');
+      const scope = m.mention_scoped ? ` [scoped: ${(m.recipients || []).join(', ')}]` : '';
+      const metaLeft = el('span', '', `${m.from} (${m.from_platform || ''}) -> ${m.to}${scope}`);
+      const metaRight = el('span', '', m.timestamp || '');
+      head.appendChild(metaLeft);
+      head.appendChild(metaRight);
+      card.appendChild(head);
+      card.appendChild(el('div', 'msg-body', m.message || m.original_message || ''));
+      msgBox.appendChild(card);
+    }
+  }
+
+  if (forceScroll || msgs.length !== lastMsgCount) {
+    msgBox.scrollTop = msgBox.scrollHeight;
+    lastMsgCount = msgs.length;
+  }
+}
+
+async function toggleStandby(name, enabled) {
+  await apiPost('/api/standby', { room: currentRoom, name, enabled });
+  refresh();
+}
+
+async function setRouter(name) {
+  await apiPost('/api/router', { room: currentRoom, name });
+  refresh();
+}
+
+async function sendMsg() {
+  const input = document.getElementById('msgInput');
+  const text = input.value.trim();
+  if (!text) return;
+  const val = document.getElementById('targetSelect').value;
+  const body = { room: currentRoom, text };
+  if (val.startsWith('group:')) body.group_id = val.slice(6);
+  else body.to = val;
+  await apiPost('/api/send', body);
+  input.value = '';
+  refresh(true);
+}
+
+document.getElementById('sendBtn').addEventListener('click', sendMsg);
+document.getElementById('refreshBtn').addEventListener('click', () => refresh(true));
+document.getElementById('roomSelect').addEventListener('change', e => {
+  currentRoom = e.target.value;
+  lastMsgCount = -1;
+  refresh(true);
+});
+document.getElementById('msgInput').addEventListener('keydown', e => {
+  if (e.ctrlKey && e.key === 'Enter') sendMsg();
+});
+
+refresh(true);
+setInterval(() => refresh(false), 3000);
+</script>
+</body>
+</html>

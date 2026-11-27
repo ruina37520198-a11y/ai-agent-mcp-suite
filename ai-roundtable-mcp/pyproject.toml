@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ai-roundtable-mcp"
+version = "0.1.0"
+description = "Zero-dependency local MCP server, CLI, web dashboard, and four-platform bridge (Antigravity, Claude Code, Codex, Hermes) for multi-agent roundtable collaboration."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+authors = [
+  { name = "AI Roundtable Contributors" }
+]
+keywords = ["mcp", "ai-agent", "multi-agent", "roundtable", "antigravity", "claude-code", "codex", "hermes"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Software Development :: Libraries :: Application Frameworks",
+]
+dependencies = []
+
+[project.scripts]
+roundtable = "ai_roundtable.cli:main"
+roundtable-mcp = "ai_roundtable.mcp_server:main"
+roundtable-ui = "ai_roundtable.dashboard:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+ai_roundtable = ["static/*"]

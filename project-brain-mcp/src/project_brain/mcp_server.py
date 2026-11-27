@@ -1,0 +1,516 @@
+"""Zero-dependency standard MCP stdio Server for Project Brain."""
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+from pathlib import Path
+import sys
+from typing import Any
+
+from project_brain import BrainError, __version__
+from project_brain.briefing import (
+    find_references,
+    find_symbol,
+    get_coordination_status,
+    get_edit_brief,
+    get_symbols_overview,
+    query_code_graph,
+    query_issues,
+    search_docs,
+)
+from project_brain.config import list_presets, load_config, resolve_root
+from project_brain.guard import run_guard
+from project_brain.indexer import build_or_update_index
+
+SERVER_INFO = {"name": "project-brain", "version": __version__}
+
+_ROOT_PROP = {
+    "type": "string",
+    "description": "Optional project root directory path. Pass the active workspace root when working outside the server's default root.",
+}
+_MAX_RESPONSE_CHARS_PROP = {
+    "type": "integer",
+    "default": 10000,
+    "description": "Global JSON response character budget (0 = unlimited). Excess large arrays/excerpts are trimmed safely.",
+}
+
+_BASE_TOOLS = [
+    {
+        "name": "brain_edit_brief",
+        "description": (
+            "Call BEFORE editing files. Returns path-matched custom contracts, doc excerpts, "
+            "recommended checks, Python/JS/TS/C#/Go/Rust code graph impact, covering tests, "
+            "open issues, and active work claims."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "paths": {"type": "array", "items": {"type": "string"}, "description": "Repo-relative target paths."},
+                "include_body": {"type": "boolean", "default": True},
+                "max_chars": {"type": "integer", "default": 5000},
+                "max_symbols": {"type": "integer", "default": 15},
+                "max_edges": {"type": "integer", "default": 15},
+                "include_roster": {"type": "boolean", "default": False},
+            },
+            "required": ["paths"],
+        },
+    },
+    {
+        "name": "brain_code_graph",
+        "description": "Query symbols, reverse callers/importers, API routes <-> frontend callers, and covering tests.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "kind": {"type": "string", "enum": ["auto", "symbol", "file", "dependents", "tests", "api"], "default": "auto"},
+                "limit": {"type": "integer", "default": 15},
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "brain_symbols_overview",
+        "description": "Zero-LSP structural symbol outline (classes/functions/methods with line spans) for a file or folder before reading full code.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Repo-relative source file or directory path."},
+                "depth": {"type": "integer", "default": 2, "description": "1 = top-level classes/functions only; 2 = include methods."},
+                "limit": {"type": "integer", "default": 80},
+            },
+            "required": ["path"],
+        },
+    },
+    {
+        "name": "brain_find_symbol",
+        "description": "Locate symbol definitions by name or Class.method / Class/method path, optionally returning only that symbol's source body lines.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name_path": {"type": "string", "description": "Symbol name or qualified path (e.g. 'MyClass.run' or 'MyClass/run')."},
+                "relative_path": {"type": "string", "default": "", "description": "Optional repo-relative file or folder scope."},
+                "kind": {"type": "string", "default": "", "description": "Optional kind filter (function, method, class, cs_type, cs_method, js_function, etc.)."},
+                "include_body": {"type": "boolean", "default": False},
+                "substring_matching": {"type": "boolean", "default": False},
+                "max_body_lines": {"type": "integer", "default": 120},
+                "limit": {"type": "integer", "default": 10},
+            },
+            "required": ["name_path"],
+        },
+    },
+    {
+        "name": "brain_find_references",
+        "description": "Find caller-qualified references/usages of a symbol across files, ranked by qualifier & import-graph confidence.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name_path": {"type": "string", "description": "Target symbol name or Class.method path."},
+                "definition_file": {"type": "string", "default": "", "description": "Optional defining file to sharpen import-graph confidence."},
+                "relative_path": {"type": "string", "default": "", "description": "Optional search scope file or folder."},
+                "include_snippets": {"type": "boolean", "default": True},
+                "limit": {"type": "integer", "default": 20},
+            },
+            "required": ["name_path"],
+        },
+    },
+    {
+        "name": "brain_search_docs",
+        "description": (
+            "Search repository docs with CJK+English FTS5 ranking. Defaults to scope='active' "
+            "(constitution, active docs, issues, skills, READMEs) while isolating archive/logs/plans."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "scope": {"type": "string", "enum": ["active", "issues", "skills", "history", "all"], "default": "active"},
+                "limit": {"type": "integer", "default": 8},
+                "excerpt_chars": {"type": "integer", "default": 320},
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "brain_issues",
+        "description": "Query structured issues parsed from Markdown issue trackers.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "default": ""},
+                "status": {"type": "string", "default": "open"},
+                "limit": {"type": "integer", "default": 15},
+                "include_detail": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "brain_guard",
+        "description": "Run security, path-boundary, config-health, and custom regex guardrails on paths or staged blobs.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "paths": {"type": "array", "items": {"type": "string"}},
+                "staged_only": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "brain_coordination",
+        "description": "Inspect local work claims and optional external collaborator roster.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "paths": {"type": "array", "items": {"type": "string"}},
+            },
+        },
+    },
+    {
+        "name": "brain_reindex",
+        "description": "Incrementally update or rebuild the local SQLite FTS5 & code graph index.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "force": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "brain_config_summary",
+        "description": "Inspect active preset, configured contracts, custom guard rules, and available presets.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+        },
+    },
+]
+
+
+TOOLS = [
+    {
+        **tool,
+        "inputSchema": {
+            **tool["inputSchema"],
+            "properties": {
+                **tool["inputSchema"].get("properties", {}),
+                "root": _ROOT_PROP,
+                "max_response_chars": _MAX_RESPONSE_CHARS_PROP,
+            },
+        },
+    }
+    for tool in _BASE_TOOLS
+]
+
+
+def _dump_compact(payload: dict[str, Any]) -> str:
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def _serialize_with_budget(payload: dict[str, Any], max_response_chars: int) -> str:
+    """Serialize compactly and progressively trim oversized arrays/excerpts to obey max_response_chars."""
+    text = _dump_compact(payload)
+    if max_response_chars <= 0 or len(text) <= max_response_chars:
+        return text
+
+    orig_len = len(text)
+    trimmed = copy.deepcopy(payload)
+    trunc_info = {
+        "reason": "max_response_chars",
+        "limit": max_response_chars,
+        "original_chars": orig_len,
+        "hint": "Narrow paths/query, pass specific kind, or raise max_response_chars.",
+    }
+    trimmed["_truncated"] = trunc_info
+
+    # 1) Shrink contract_excerpts bodies, then drop trailing excerpts if needed
+    excerpts = trimmed.get("contract_excerpts")
+    if isinstance(excerpts, list) and excerpts:
+        for ex in excerpts:
+            if isinstance(ex, dict) and isinstance(ex.get("body"), str) and len(ex["body"]) > 240:
+                ex["body"] = ex["body"][:200] + "\n...[budget-trimmed]"
+        while len(excerpts) > 1 and len(_dump_compact(trimmed)) > max_response_chars:
+            excerpts.pop()
+        if len(excerpts) == 1 and len(_dump_compact(trimmed)) > max_response_chars:
+            if isinstance(excerpts[0], dict) and "body" in excerpts[0]:
+                excerpts[0]["body"] = str(excerpts[0]["body"])[:120] + "...[budget-trimmed]"
+
+    # 2) Shrink code_impact lists
+    impacts = trimmed.get("code_impact")
+    if isinstance(impacts, list) and len(_dump_compact(trimmed)) > max_response_chars:
+        for cap in (8, 4, 2):
+            if len(_dump_compact(trimmed)) <= max_response_chars:
+                break
+            for item in impacts:
+                if not isinstance(item, dict):
+                    continue
+                for k in ("symbols", "depends_on", "imported_by", "cross_language_api_peers", "api_endpoints"):
+                    if isinstance(item.get(k), list) and len(item[k]) > cap:
+                        item[k] = item[k][:cap]
+
+    # 3) Shrink search/issues/graph result lists
+    if isinstance(trimmed.get("results"), list):
+        for r in trimmed["results"]:
+            if isinstance(r, dict) and isinstance(r.get("excerpt"), str) and len(r["excerpt"]) > 160:
+                r["excerpt"] = r["excerpt"][:140] + "..."
+        while len(trimmed["results"]) > 1 and len(_dump_compact(trimmed)) > max_response_chars:
+            trimmed["results"].pop()
+
+    if isinstance(trimmed.get("issues"), list):
+        for r in trimmed["issues"]:
+            if isinstance(r, dict):
+                r.pop("detail", None)
+        while len(trimmed["issues"]) > 1 and len(_dump_compact(trimmed)) > max_response_chars:
+            trimmed["issues"].pop()
+
+    for list_key in ("symbols", "edges", "api_links", "references"):
+        lst = trimmed.get(list_key)
+        if isinstance(lst, list):
+            while len(lst) > 2 and len(_dump_compact(trimmed)) > max_response_chars:
+                lst.pop()
+
+    if isinstance(trimmed.get("matches"), list):
+        for m in trimmed["matches"]:
+            if isinstance(m, dict) and isinstance(m.get("body"), str) and len(m["body"]) > 240:
+                m["body"] = m["body"][:200] + "\n...[budget-trimmed]"
+        while len(trimmed["matches"]) > 1 and len(_dump_compact(trimmed)) > max_response_chars:
+            trimmed["matches"].pop()
+
+    out = _dump_compact(trimmed)
+    if len(out) <= max_response_chars:
+        return out
+
+    # Final safe JSON fallback: fit strictly inside max_response_chars even after JSON escaping
+    fallback: dict[str, Any] = {"_truncated": trunc_info, "keys": list(payload.keys())}
+    base_len = len(_dump_compact(fallback))
+    if base_len < max_response_chars - 24:
+        lo, hi = 0, min(len(out), max_response_chars - base_len)
+        best = ""
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            cand = _dump_compact({**fallback, "preview": out[:mid]})
+            if len(cand) <= max_response_chars:
+                best = cand
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        if best:
+            return best
+    if base_len <= max_response_chars:
+        return _dump_compact(fallback)
+    return _dump_compact({"_truncated": {"reason": "max_response_chars", "limit": max_response_chars, "original_chars": orig_len}})
+
+
+def _resolve_call_root(default_root: Path, default_db: Path | None, args: dict[str, Any]) -> tuple[Path, Path | None]:
+    raw_root = str(args.get("root") or "").strip()
+    if not raw_root:
+        return default_root, default_db
+    target = Path(raw_root).expanduser().resolve()
+    if not target.is_dir():
+        raise BrainError(f"Requested project root does not exist: {raw_root}")
+    return target, None
+
+
+def _dispatch_tool(root: Path, db_path: Path | None, name: str, args: dict[str, Any]) -> dict[str, Any]:
+    target_root, target_db = _resolve_call_root(root, db_path, args)
+    if name == "brain_edit_brief":
+        return get_edit_brief(
+            target_root,
+            args.get("paths") or [],
+            include_body=bool(args.get("include_body", True)),
+            max_chars=int(args.get("max_chars", 5000)),
+            max_symbols=int(args.get("max_symbols", 15)),
+            max_edges=int(args.get("max_edges", 15)),
+            include_roster=bool(args.get("include_roster", False)),
+            db_path=target_db,
+        )
+    if name == "brain_code_graph":
+        return query_code_graph(
+            target_root,
+            str(args.get("query", "")),
+            kind=str(args.get("kind", "auto")),
+            limit=int(args.get("limit", 15)),
+            db_path=target_db,
+        )
+    if name == "brain_symbols_overview":
+        return get_symbols_overview(
+            target_root,
+            str(args.get("path", "")),
+            depth=int(args.get("depth", 2)),
+            limit=int(args.get("limit", 80)),
+            db_path=target_db,
+        )
+    if name == "brain_find_symbol":
+        return find_symbol(
+            target_root,
+            str(args.get("name_path", "")),
+            relative_path=str(args.get("relative_path", "")),
+            kind=str(args.get("kind", "")),
+            include_body=bool(args.get("include_body", False)),
+            substring_matching=bool(args.get("substring_matching", False)),
+            max_body_lines=int(args.get("max_body_lines", 120)),
+            limit=int(args.get("limit", 10)),
+            db_path=target_db,
+        )
+    if name == "brain_find_references":
+        return find_references(
+            target_root,
+            str(args.get("name_path", "")),
+            definition_file=str(args.get("definition_file", "")),
+            relative_path=str(args.get("relative_path", "")),
+            include_snippets=bool(args.get("include_snippets", True)),
+            limit=int(args.get("limit", 20)),
+            db_path=target_db,
+        )
+    if name == "brain_search_docs":
+        return search_docs(
+            target_root,
+            str(args.get("query", "")),
+            scope=str(args.get("scope", "active")),
+            limit=int(args.get("limit", 8)),
+            excerpt_chars=int(args.get("excerpt_chars", 320)),
+            db_path=target_db,
+        )
+    if name == "brain_issues":
+        return query_issues(
+            target_root,
+            query=str(args.get("query", "")),
+            status=str(args.get("status", "open")),
+            limit=int(args.get("limit", 15)),
+            include_detail=bool(args.get("include_detail", False)),
+            db_path=target_db,
+        )
+    if name == "brain_guard":
+        return run_guard(target_root, paths=args.get("paths") or None, staged_only=bool(args.get("staged_only", False)))
+    if name == "brain_coordination":
+        return get_coordination_status(target_root, paths=args.get("paths") or None)
+    if name == "brain_reindex":
+        return build_or_update_index(target_root, db_path=target_db, force=bool(args.get("force", False)))
+    if name == "brain_config_summary":
+        cfg = load_config(target_root)
+        return {
+            "root": str(target_root),
+            "preset": cfg.get("preset", "default"),
+            "available_presets": sorted(list_presets()),
+            "contract_ids": sorted(cfg.get("contracts", {})),
+            "custom_guard_rule_ids": [r.get("id") for r in cfg.get("guard", {}).get("custom_rules", []) if isinstance(r, dict)],
+            "active_tiers": cfg.get("docs", {}).get("active_tiers", []),
+        }
+    raise KeyError(f"Unknown tool: {name}")
+
+
+def handle_message(root: Path, msg: dict[str, Any], *, db_path: Path | None = None) -> dict[str, Any] | None:
+    msg_id = msg.get("id")
+    method = msg.get("method", "")
+    params = msg.get("params") or {}
+
+    if method == "notifications/initialized":
+        return None
+    if method == "initialize":
+        proto = params.get("protocolVersion") or "2024-11-05"
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "protocolVersion": proto,
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": SERVER_INFO,
+            },
+        }
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": TOOLS}}
+    if method == "tools/call":
+        tname = params.get("name", "")
+        targs = params.get("arguments") or {}
+        try:
+            payload = _dispatch_tool(root, db_path, tname, targs)
+            max_resp = int(targs.get("max_response_chars", 10000))
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {
+                    "content": [{"type": "text", "text": _serialize_with_budget(payload, max_resp)}],
+                    "isError": False,
+                },
+            }
+        except Exception as exc:
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {
+                    "content": [{"type": "text", "text": f"{type(exc).__name__}: {exc}"}],
+                    "isError": True,
+                },
+            }
+    if msg_id is not None:
+        return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+    return None
+
+
+def _read_next_message(stream) -> tuple[dict[str, Any] | None, str]:
+    while True:
+        raw_line = stream.readline()
+        if not raw_line:
+            return None, "eof"
+        line_str = raw_line.decode("utf-8-sig", errors="replace").strip()
+        if not line_str:
+            continue
+        if line_str.startswith("{"):
+            return json.loads(line_str), "ndjson"
+        headers: dict[str, str] = {}
+        cur = line_str
+        while cur:
+            k, _, v = cur.partition(":")
+            headers[k.strip().casefold()] = v.strip()
+            nxt = stream.readline()
+            if not nxt:
+                break
+            cur = nxt.decode("ascii", errors="replace").strip()
+        length = int(headers.get("content-length", "0"))
+        if length <= 0:
+            continue
+        body = stream.read(length)
+        if not body:
+            return None, "eof"
+        return json.loads(body.decode("utf-8")), "lsp"
+
+
+def _write_message(stream, payload: dict[str, Any], mode: str) -> None:
+    encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    if mode == "lsp":
+        header = f"Content-Length: {len(encoded)}\r\n\r\n".encode("ascii")
+        stream.write(header + encoded)
+    else:
+        stream.write(encoded + b"\n")
+    stream.flush()
+
+
+def serve_stdio(root: Path | None = None, *, db_path: Path | None = None) -> int:
+    root_p = resolve_root(root)
+    stdin_buf = sys.stdin.buffer
+    stdout_buf = sys.stdout.buffer
+    while True:
+        try:
+            msg, mode = _read_next_message(stdin_buf)
+        except Exception as exc:
+            print(f"[project-brain-mcp] read error: {exc}", file=sys.stderr, flush=True)
+            break
+        if msg is None:
+            break
+        resp = handle_message(root_p, msg, db_path=db_path)
+        if resp is not None:
+            _write_message(stdout_buf, resp, mode)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Project Brain MCP stdio server")
+    parser.add_argument("--root", type=Path, default=None, help="Target repository root (defaults to CWD)")
+    parser.add_argument("--db", type=Path, default=None, help="Optional SQLite index path override")
+    args = parser.parse_args(argv)
+    return serve_stdio(args.root, db_path=args.db)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

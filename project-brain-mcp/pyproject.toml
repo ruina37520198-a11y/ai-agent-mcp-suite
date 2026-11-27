@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "project-brain-mcp"
+version = "0.1.0"
+description = "Zero-dependency local MCP server, cross-language code graph, tiered FTS5 doc search, and staged commit guard for AI coding agents."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+authors = [
+  { name = "Project Brain Contributors" }
+]
+keywords = ["mcp", "ai-agent", "code-graph", "sqlite-fts5", "guardrails", "claude-code", "codex", "antigravity"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Software Development :: Quality Assurance",
+]
+dependencies = []
+
+[project.scripts]
+project-brain = "project_brain.cli:main"
+project-brain-mcp = "project_brain.mcp_server:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+project_brain = ["presets/*.json"]

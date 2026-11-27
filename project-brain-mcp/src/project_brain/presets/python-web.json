@@ -1,0 +1,12 @@
+{
+  "preset": "python-web",
+  "contracts": {
+    "api-surface": {
+      "title": "Backend API and Frontend Sync",
+      "paths": ["src/**", "app/**", "api/**", "web/**", "frontend/**"],
+      "docs": [],
+      "checks": ["python -B -m unittest discover -s tests -v"],
+      "notes": "Verify cross-language API routes and frontend callers with brain_code_graph(kind='api')."
+    }
+  }
+}

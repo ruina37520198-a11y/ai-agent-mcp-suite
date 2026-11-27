@@ -1,0 +1,31 @@
+{
+  "preset": "docs-heavy",
+  "docs": {
+    "active_globs": [
+      "docs/contracts/**",
+      "docs/specs/**",
+      "docs/architecture/**",
+      "docs/adr/**",
+      "docs/rfc/**",
+      "docs/README.md"
+    ],
+    "history_globs": [
+      "docs/archive/**",
+      "docs/history/**",
+      "docs/legacy/**",
+      "docs/deprecated/**",
+      "docs/meetings/**",
+      "CHANGELOG.md"
+    ],
+    "debug_globs": [
+      "docs/debug/**",
+      "docs/logs/**",
+      "docs/incidents/**"
+    ],
+    "planning_globs": [
+      "docs/plans/**",
+      "docs/proposals/**",
+      "docs/drafts/**"
+    ]
+  }
+}

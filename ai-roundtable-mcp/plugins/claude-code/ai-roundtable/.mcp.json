@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "ai-roundtable": {
+      "command": "roundtable-mcp",
+      "args": []
+    }
+  }
+}

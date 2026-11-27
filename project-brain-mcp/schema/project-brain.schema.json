@@ -1,0 +1,110 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Project Brain Configuration",
+  "description": "Configuration for project-brain-mcp (.project-brain.json and optional .project-brain.local.json overrides).",
+  "type": "object",
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Optional path or URL to this JSON schema."
+    },
+    "preset": {
+      "oneOf": [
+        { "type": "string" },
+        { "type": "array", "items": { "type": "string" } }
+      ],
+      "description": "Built-in base preset name(s): default, python-web, unity-csharp, docs-heavy."
+    },
+    "index": {
+      "type": "object",
+      "properties": {
+        "respect_gitignore": { "type": "boolean", "default": true },
+        "include_roots": { "type": "array", "items": { "type": "string" } },
+        "exclude_dirs": { "type": "array", "items": { "type": "string" } },
+        "extensions": { "type": "array", "items": { "type": "string" } },
+        "max_file_kb": { "type": "integer", "minimum": 1, "default": 512 }
+      }
+    },
+    "docs": {
+      "type": "object",
+      "properties": {
+        "trusted_dot_roots": { "type": "array", "items": { "type": "string" } },
+        "trusted_dot_subpaths": { "type": "array", "items": { "type": "string" } },
+        "constitution": { "type": "array", "items": { "type": "string" } },
+        "issue_globs": { "type": "array", "items": { "type": "string" } },
+        "active_globs": { "type": "array", "items": { "type": "string" } },
+        "skill_globs": { "type": "array", "items": { "type": "string" } },
+        "history_globs": { "type": "array", "items": { "type": "string" } },
+        "planning_globs": { "type": "array", "items": { "type": "string" } },
+        "debug_globs": { "type": "array", "items": { "type": "string" } },
+        "active_tiers": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "contracts": {
+      "type": "object",
+      "description": "Map of contract rule ID -> path matching rule, linked docs, checks, and inline notes.",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["paths"],
+        "properties": {
+          "title": { "type": "string" },
+          "paths": { "type": "array", "items": { "type": "string" } },
+          "docs": { "type": "array", "items": { "type": "string" } },
+          "checks": { "type": "array", "items": { "type": "string" } },
+          "notes": { "type": "string" }
+        }
+      }
+    },
+    "guard": {
+      "type": "object",
+      "properties": {
+        "scan_secrets": { "type": "boolean", "default": true },
+        "scan_personal_paths": { "type": "boolean", "default": true },
+        "personal_path_exempt_globs": { "type": "array", "items": { "type": "string" } },
+        "forbidden_paths": { "type": "array", "items": { "type": "string" } },
+        "protected_files": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["paths"],
+            "properties": {
+              "paths": { "type": "array", "items": { "type": "string" } },
+              "message": { "type": "string" }
+            }
+          }
+        },
+        "custom_rules": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "pattern"],
+            "properties": {
+              "id": { "type": "string" },
+              "pattern": { "type": "string" },
+              "message": { "type": "string" },
+              "severity": { "type": "string", "enum": ["error", "warning"], "default": "error" },
+              "paths": { "type": "array", "items": { "type": "string" } },
+              "exclude_paths": { "type": "array", "items": { "type": "string" } }
+            }
+          }
+        },
+        "max_file_kb": { "type": "integer", "minimum": 1, "default": 1024 },
+        "text_extensions": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "issues": {
+      "type": "object",
+      "properties": {
+        "id_regex": { "type": "string" },
+        "closed_statuses": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "coordination": {
+      "type": "object",
+      "properties": {
+        "claims_file": { "type": "string", "default": ".project-brain/claims.json" },
+        "external_roster_file": { "type": "string", "default": "" }
+      }
+    }
+  }
+}

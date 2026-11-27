@@ -1,0 +1,11 @@
+{
+  "name": "project-brain",
+  "displayName": "Project Brain",
+  "description": "Zero-dependency local MCP server providing path-scoped contracts, cross-language code graphs, tiered CJK+English FTS5 doc search, and staged commit guardrails.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Initialize Project Brain for this repository and check active contracts",
+    "Run brain_edit_brief on the files I am about to modify",
+    "Add a custom guard rule or contract for this module"
+  ]
+}

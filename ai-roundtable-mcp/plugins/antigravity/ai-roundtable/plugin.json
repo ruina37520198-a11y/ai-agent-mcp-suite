@@ -1,0 +1,11 @@
+{
+  "name": "ai-roundtable",
+  "displayName": "AI Roundtable",
+  "description": "Zero-dependency local MCP server for multi-agent messaging across Antigravity, Claude Code, Codex, and Hermes with a Main Router.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Register this session in AI Roundtable and list active peers",
+    "Check unread Roundtable messages for this session",
+    "Send a message to another session via Roundtable"
+  ]
+}

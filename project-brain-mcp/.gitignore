@@ -1,0 +1,12 @@
+.project-brain/
+.project-brain.local.json
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.venv/
+.pytest_cache/
+.ruff_cache/
+.DS_Store
+Thumbs.db

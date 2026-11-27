@@ -1,0 +1,44 @@
+{
+  "preset": "unity-csharp",
+  "index": {
+    "include_roots": ["Assets", "Packages", "docs"],
+    "exclude_dirs": [
+      ".git",
+      "Library",
+      "Temp",
+      "Obj",
+      "Logs",
+      "UserSettings",
+      "MemoryCaptures",
+      "Recordings",
+      "Build",
+      "Builds",
+      ".vs",
+      ".idea",
+      ".project-brain"
+    ]
+  },
+  "contracts": {
+    "unity-scripts": {
+      "title": "Unity C# Gameplay & Editor Scripts",
+      "paths": ["Assets/**/*.cs", "Packages/**/*.cs"],
+      "docs": [],
+      "checks": [],
+      "notes": "Avoid allocating per-frame objects inside Update(); keep Editor scripts under Editor/ folders."
+    }
+  },
+  "guard": {
+    "forbidden_paths": [
+      ".env",
+      ".env.*",
+      "*.pem",
+      "*.key",
+      "Library/**",
+      "Temp/**",
+      "Obj/**",
+      "Logs/**",
+      "UserSettings/**",
+      ".project-brain/**"
+    ]
+  }
+}

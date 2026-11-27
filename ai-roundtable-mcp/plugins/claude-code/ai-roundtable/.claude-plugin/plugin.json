@@ -1,0 +1,5 @@
+{
+  "name": "ai-roundtable",
+  "version": "0.1.0",
+  "description": "Zero-dependency local MCP server for cross-platform AI agent contact (Antigravity, Claude Code, Codex, Hermes) with a Main Router."
+}

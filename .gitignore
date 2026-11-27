@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.venv/
+.pytest_cache/
+.project-brain/
+.project-brain.local.json
+.roundtable/
+*.tmp
+*.lock
+*.sqlite
+*.sqlite-*
+*.bak
+*.bak-*

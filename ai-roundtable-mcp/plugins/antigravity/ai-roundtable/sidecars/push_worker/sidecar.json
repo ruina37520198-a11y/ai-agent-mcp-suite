@@ -1,0 +1,7 @@
+{
+  "display_name": "AI Roundtable Push Worker",
+  "description": "Optional background push worker that delivers queued AI Roundtable messages to Antigravity conversations via local language_server agentapi.",
+  "command": "python",
+  "args": ["-B", "-u", "-m", "ai_roundtable.cli", "agy-daemon"],
+  "restart_policy": "always"
+}

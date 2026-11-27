@@ -1,0 +1,6 @@
+{
+  "name": "project-brain",
+  "version": "0.1.0",
+  "description": "Zero-dependency local MCP server providing path-scoped contracts, cross-language code graphs, tiered FTS5 doc search, and staged commit guardrails.",
+  "license": "MIT"
+}
