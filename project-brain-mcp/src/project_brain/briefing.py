@@ -951,7 +951,7 @@ def _find_references_in_conn(
             conf, c_rank = "high", 0
         elif (sf in def_files or sf in importing_files) and not explicit_other_owner:
             conf, c_rank = "high", 1
-        elif rk in ("import_ref", "inherit", "decorator") and not explicit_other_owner:
+        elif rk in ("import_ref", "inherit", "decorator", "type_ref") and not explicit_other_owner:
             conf, c_rank = "medium", 2
         elif explicit_other_owner:
             conf, c_rank = "other_owner", 4

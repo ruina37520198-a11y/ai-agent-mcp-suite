@@ -179,18 +179,19 @@ class InitAndMcpTests(unittest.TestCase):
         )
         self.assertEqual(res.returncode, 0, res.stderr.decode("utf-8", errors="replace"))
         lines = [json.loads(ln) for ln in res.stdout.decode("utf-8").splitlines() if ln.strip()]
-        self.assertEqual([ln["id"] for ln in lines], [1, 2, 3, 4, 5, 6])
+        by_id = {ln["id"]: ln for ln in lines}
+        self.assertEqual(set(by_id.keys()), {1, 2, 3, 4, 5, 6})
 
-        sum_a = json.loads(lines[1]["result"]["content"][0]["text"])
-        sum_b = json.loads(lines[2]["result"]["content"][0]["text"])
+        sum_a = json.loads(by_id[2]["result"]["content"][0]["text"])
+        sum_b = json.loads(by_id[3]["result"]["content"][0]["text"])
         self.assertEqual(sum_a["preset"], "default")
         self.assertEqual(sum_b["preset"], "unity-csharp")
 
-        srch_b = json.loads(lines[3]["result"]["content"][0]["text"])
-        srch_a = json.loads(lines[4]["result"]["content"][0]["text"])
+        srch_b = json.loads(by_id[4]["result"]["content"][0]["text"])
+        srch_a = json.loads(by_id[5]["result"]["content"][0]["text"])
         self.assertEqual([r["path"] for r in srch_b["results"]], ["docs/beta.md"])
         self.assertEqual(srch_a["count"], 0)
-        self.assertTrue(lines[5]["result"]["isError"])
+        self.assertTrue(by_id[6]["result"]["isError"])
 
     def test_mcp_compact_json_and_max_response_chars_budget(self):
         from project_brain.mcp_server import handle_message

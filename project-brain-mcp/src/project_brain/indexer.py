@@ -9,6 +9,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import sqlite3
+import threading
 import time
 from typing import Any
 
@@ -25,8 +26,13 @@ from project_brain.config import (
 PY_ROUTE_RE = re.compile(r"(/(?:api|v\d+|vt)/[A-Za-z0-9_./{}-]+)")
 
 JS_FUNC_RE = re.compile(r"(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(([^)]*)\)")
-JS_CONST_FN_RE = re.compile(r"(?:export\s+)?(?:const|let)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?\(([^)]*)\)\s*=>")
-JS_CLASS_RE = re.compile(r"(?:export\s+)?class\s+([A-Za-z_$][A-Za-z0-9_$]*)")
+JS_CONST_FN_RE = re.compile(
+    r"(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?(?:function(?:\s+[A-Za-z_$][A-Za-z0-9_$]*)?\s*\(([^)]*)\)|\(([^)]*)\)\s*=>)"
+)
+JS_PROP_FN_RE = re.compile(
+    r"^\s*([A-Za-z_$][A-Za-z0-9_$.]*)\.([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?(?:function(?:\s+[A-Za-z_$][A-Za-z0-9_$]*)?\s*\(([^)]*)\)|\(([^)]*)\)\s*=>)"
+)
+JS_CLASS_RE = re.compile(r"(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+([A-Za-z_$][A-Za-z0-9_$]*)")
 JS_IMPORT_RE = re.compile(r"""(?:import\s+.*?\s+from\s+|require\s*\(\s*)['"]([^'"]+)['"]""")
 JS_API_CALL_RE = re.compile(r"""(?:fetch|axios\.[a-z]+|EventSource|WebSocket)\s*\(\s*[`'"]([^`'"]*?/(?:api|v\d+|vt)/[^`'"$?]+)""")
 JS_API_LIT_RE = re.compile(r"""[`'"](/(?:api|v\d+|vt)/[A-Za-z0-9_./${}-]+)[`'"]""")
@@ -173,6 +179,7 @@ def _iter_repo_files(root_p: Path, cfg: dict[str, Any]) -> list[tuple[str, Path]
     idx_cfg = cfg.get("index", {})
     docs_cfg = cfg.get("docs", {})
     exclude_dirs = {str(d).casefold() for d in idx_cfg.get("exclude_dirs", [])}
+    exclude_globs = [str(g) for g in idx_cfg.get("exclude_globs", []) if str(g).strip()]
     include_roots = {str(r).replace("\\", "/").strip("/").casefold() for r in idx_cfg.get("include_roots", []) if str(r).strip()}
     indexed_exts = {str(e).casefold() for e in idx_cfg.get("extensions", [])}
     max_bytes = int(idx_cfg.get("max_file_kb", 512)) * 1024
@@ -239,6 +246,8 @@ def _iter_repo_files(root_p: Path, cfg: dict[str, Any]) -> list[tuple[str, Path]
             rel = fn if rel_dir == "." else f"{rel_dir}/{fn}"
             ext = Path(fn).suffix.casefold()
             if indexed_exts and ext not in indexed_exts:
+                continue
+            if exclude_globs and match_any_glob(rel, exclude_globs):
                 continue
             if gi_rules and not rel.startswith(".") and _is_gitignored(rel, False, gi_rules):
                 continue
@@ -340,9 +349,76 @@ def _resolve_py_module_to_rel(root: Path, mod: str) -> str | None:
 _BRACE_NEW_RE = re.compile(r"\bnew\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(|<|\[|\{)")
 _BRACE_ATTR_CALL_RE = re.compile(r"([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\(")
 _BRACE_BARE_CALL_RE = re.compile(r"(?:^|[^.\w$])([A-Za-z_$][A-Za-z0-9_$]*)\s*\(")
-_JS_METHOD_RE = re.compile(
-    r"^\s*(?:(?:public|private|protected|static|async|override)\s+)*([A-Za-z_$][A-Za-z0-9_$]*)\s*\(([^)]*)\)\s*(?::\s*[^\{]+)?\{"
+_BRACE_QUAL_TYPE_RE = re.compile(r"\b([a-z_][A-Za-z0-9_]*)\s*\.\s*([A-Z][A-Za-z0-9_]{2,})\b(?!\s*\()")
+_GO_STRUCT_LIT_RE = re.compile(r"(?:^|[^.\w$])([A-Z][A-Za-z0-9_]{2,})\s*\{")
+_GO_FIELD_TYPE_RE = re.compile(r"^\s*[A-Za-z_][A-Za-z0-9_]*\s+\*?(?:\[\])?(?:([a-z_][A-Za-z0-9_]*)\.)?([A-Z][A-Za-z0-9_]{2,})\b")
+_TS_TYPE_ANNOT_RE = re.compile(r":\s*(?:readonly\s+)?(?:[A-Za-z_$][A-Za-z0-9_$]*\.)?([A-Z][A-Za-z0-9_]{2,})\b")
+_TYPE_REF_SKIP = frozenset({
+    "String", "Number", "Boolean", "Object", "Array", "Promise", "Error", "Record",
+    "Partial", "Required", "Readonly", "Pick", "Omit", "Map", "Set", "Date", "RegExp",
+    "Uint8Array", "Buffer", "Function", "Symbol", "Void", "Any", "Never", "Unknown",
+    "Context", "Duration", "Time", "Reader", "Writer", "Closer", "Testing",
+    "True", "False", "None", "Null",
+})
+_JS_METHOD_START_RE = re.compile(
+    r"^\s*(?:(?:public|private|protected|static|async|override|readonly|get|set)\s+)*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>{}]*>)?\s*\("
 )
+
+
+def _match_ts_method_header(
+    lines: list[str],
+    masked: list[str],
+    start_ln: int,
+    max_ln: int,
+) -> tuple[str, str, int] | None:
+    """Match a JS/TS class method header (including multiline params and TS modifiers) and return (name, params, body_open_ln)."""
+    raw = lines[start_ln - 1]
+    m = _JS_METHOD_START_RE.match(raw)
+    if not m:
+        return None
+    name = m.group(1)
+    if name in _REF_SKIP_NAMES:
+        return None
+    # Scan balanced '(' ... ')' across up to 15 lines in masked text, then locate body '{'
+    paren_depth = 0
+    started = False
+    end_paren_ln = start_ln
+    end_paren_col = 0
+    limit_ln = min(max_ln, start_ln + 15)
+    for cur in range(start_ln, limit_ln + 1):
+        ml = masked[cur - 1]
+        col_start = m.end() - 1 if cur == start_ln else 0
+        for col in range(col_start, len(ml)):
+            ch = ml[col]
+            if ch == "(":
+                paren_depth += 1
+                started = True
+            elif ch == ")":
+                if started:
+                    paren_depth -= 1
+                    if paren_depth == 0:
+                        end_paren_ln = cur
+                        end_paren_col = col + 1
+                        break
+        if started and paren_depth == 0:
+            break
+    if not started or paren_depth != 0:
+        return None
+    # After closing ')', look for method body '{' on same or next 2 lines (before any ';')
+    for cur in range(end_paren_ln, min(max_ln, end_paren_ln + 3) + 1):
+        tail = masked[cur - 1][end_paren_col if cur == end_paren_ln else 0 :]
+        brace_pos = tail.find("{")
+        semi_pos = tail.find(";")
+        if semi_pos != -1 and (brace_pos == -1 or semi_pos < brace_pos):
+            return None
+        if brace_pos != -1:
+            # Build compact param summary from raw lines
+            raw_sig = " ".join(l.strip() for l in lines[start_ln - 1 : end_paren_ln])
+            p_start = raw_sig.find("(")
+            p_end = raw_sig.rfind(")")
+            params = raw_sig[p_start + 1 : p_end].strip()[:80] if p_start != -1 and p_end > p_start else ""
+            return name, params, cur
+    return None
 
 
 def _strip_brace_comments_and_strings(lines: list[str]) -> list[str]:
@@ -426,8 +502,9 @@ def _extract_brace_lang_refs(
     *,
     class_kinds: tuple[str, ...],
     method_kinds: tuple[str, ...],
+    extract_type_refs: bool = False,
 ) -> list[tuple]:
-    """Extract caller-qualified call/instantiation references from masked C#/JS/TS/Go/Rust lines."""
+    """Extract caller-qualified call/instantiation/type references from masked C#/JS/TS/Go/Rust lines."""
     classes = [(s[0], s[1], s[3], s[4]) for s in symbols if s[2] in class_kinds]
     class_methods: dict[str, set[str]] = {}
     for s in symbols:
@@ -469,30 +546,57 @@ def _extract_brace_lang_refs(
             seen.add(key)
             refs.append(key)
 
+    is_go = "go_type" in class_kinds
     for ln, line in enumerate(masked_lines, 1):
-        if "(" not in line and "{" not in line:
+        has_call_delim = "(" in line or "{" in line
+        if not has_call_delim and not extract_type_refs:
+            continue
+        if not has_call_delim and not any(ch.isupper() for ch in line):
             continue
         caller, owner_cls = _enclosing(ln)
-        for m in _BRACE_NEW_RE.finditer(line):
-            cls_n = m.group(1)
-            _add(caller, cls_n, cls_n, "new", ln)
-        attr_spans: list[tuple[int, int]] = []
-        for m in _BRACE_ATTR_CALL_RE.finditer(line):
-            obj, fn = m.group(1), m.group(2)
-            attr_spans.append(m.span())
-            if obj in ("this", "self") and owner_cls:
-                _add(caller, fn, f"{owner_cls}.{fn}", "method_call", ln)
-            else:
-                _add(caller, fn, f"{obj}.{fn}", "attr_call", ln)
-        for m in _BRACE_BARE_CALL_RE.finditer(line):
-            pos = m.start(1)
-            if any(a <= pos < b for a, b in attr_spans):
-                continue
-            fn = m.group(1)
-            if owner_cls and fn in class_methods.get(owner_cls, ()):
-                _add(caller, fn, f"{owner_cls}.{fn}", "method_call", ln)
-            else:
-                _add(caller, fn, fn, "call", ln)
+        if has_call_delim:
+            for m in _BRACE_NEW_RE.finditer(line):
+                cls_n = m.group(1)
+                _add(caller, cls_n, cls_n, "new", ln)
+            attr_spans: list[tuple[int, int]] = []
+            for m in _BRACE_ATTR_CALL_RE.finditer(line):
+                obj, fn = m.group(1), m.group(2)
+                attr_spans.append(m.span())
+                if obj in ("this", "self") and owner_cls:
+                    _add(caller, fn, f"{owner_cls}.{fn}", "method_call", ln)
+                else:
+                    _add(caller, fn, f"{obj}.{fn}", "attr_call", ln)
+            for m in _BRACE_BARE_CALL_RE.finditer(line):
+                pos = m.start(1)
+                if any(a <= pos < b for a, b in attr_spans):
+                    continue
+                fn = m.group(1)
+                if owner_cls and fn in class_methods.get(owner_cls, ()):
+                    _add(caller, fn, f"{owner_cls}.{fn}", "method_call", ln)
+                else:
+                    _add(caller, fn, fn, "call", ln)
+        if extract_type_refs:
+            for m in _BRACE_QUAL_TYPE_RE.finditer(line):
+                pkg_n, ty_n = m.group(1), m.group(2)
+                if ty_n not in _TYPE_REF_SKIP:
+                    _add(caller, ty_n, f"{pkg_n}.{ty_n}", "type_ref", ln)
+            if is_go:
+                if "{" in line:
+                    for m in _GO_STRUCT_LIT_RE.finditer(line):
+                        ty_n = m.group(1)
+                        if ty_n not in _TYPE_REF_SKIP:
+                            _add(caller, ty_n, ty_n, "new", ln)
+                mf = _GO_FIELD_TYPE_RE.match(line)
+                if mf:
+                    pkg_n, ty_n = mf.group(1), mf.group(2)
+                    if ty_n not in _TYPE_REF_SKIP:
+                        qual = f"{pkg_n}.{ty_n}" if pkg_n else ty_n
+                        _add(caller, ty_n, qual, "type_ref", ln)
+            elif ":" in line:
+                for m in _TS_TYPE_ANNOT_RE.finditer(line):
+                    ty_n = m.group(1)
+                    if ty_n not in _TYPE_REF_SKIP:
+                        _add(caller, ty_n, ty_n, "type_ref", ln)
     return refs
 
 
@@ -695,8 +799,16 @@ def _parse_web(rel: str, text: str) -> tuple[list[tuple], list[tuple], list[tupl
             symbols.append((m.group(1), m.group(1), "js_function", idx, end_ln, f"function {m.group(1)}({m.group(2).strip()})", ""))
         m2 = JS_CONST_FN_RE.search(line)
         if m2:
+            params = (m2.group(2) if m2.group(2) is not None else (m2.group(3) or "")).strip()
             end_ln = _find_brace_end_line(masked, idx)
-            symbols.append((m2.group(1), m2.group(1), "js_function", idx, end_ln, f"const {m2.group(1)} = ({m2.group(2).strip()}) =>", ""))
+            symbols.append((m2.group(1), m2.group(1), "js_function", idx, end_ln, f"const {m2.group(1)} = ({params}) =>", ""))
+        mp = JS_PROP_FN_RE.match(line)
+        if mp and mp.group(2) not in _REF_SKIP_NAMES:
+            owner_raw, fn_name = mp.group(1), mp.group(2)
+            params = (mp.group(3) if mp.group(3) is not None else (mp.group(4) or "")).strip()
+            qn = fn_name if owner_raw in ("exports", "module.exports") else f"{owner_raw}.{fn_name}"
+            end_ln = _find_brace_end_line(masked, idx)
+            symbols.append((fn_name, qn, "js_function", idx, end_ln, f"{qn}({params})", ""))
         mc = JS_CLASS_RE.search(line)
         if mc:
             end_ln = _find_brace_end_line(masked, idx)
@@ -712,14 +824,19 @@ def _parse_web(rel: str, text: str) -> tuple[list[tuple], list[tuple], list[tupl
             edges.append((mk.group(1), "i18n_key", idx))
 
     for cls_name, c_start, c_end in class_spans:
-        for ln in range(c_start + 1, min(c_end + 1, len(lines) + 1)):
-            mm = _JS_METHOD_RE.match(lines[ln - 1])
-            if mm and mm.group(1) not in _REF_SKIP_NAMES:
-                m_end = _find_brace_end_line(masked, ln)
-                m_name = mm.group(1)
-                symbols.append((m_name, f"{cls_name}.{m_name}", "js_method", ln, m_end, f"{m_name}({mm.group(2).strip()})", ""))
+        ln = c_start + 1
+        max_ln = min(c_end, len(lines))
+        while ln <= max_ln:
+            matched = _match_ts_method_header(lines, masked, ln, max_ln)
+            if matched:
+                m_name, m_params, body_open_ln = matched
+                m_end = _find_brace_end_line(masked, body_open_ln)
+                symbols.append((m_name, f"{cls_name}.{m_name}", "js_method", ln, m_end, f"{m_name}({m_params})", ""))
+                ln = max(ln + 1, m_end + 1)
+            else:
+                ln += 1
 
-    refs = _extract_brace_lang_refs(masked, symbols, class_kinds=("js_class",), method_kinds=("js_method",))
+    refs = _extract_brace_lang_refs(masked, symbols, class_kinds=("js_class",), method_kinds=("js_method",), extract_type_refs=True)
     return symbols, edges, refs, title
 
 
@@ -755,7 +872,7 @@ def _parse_csharp(rel: str, text: str) -> tuple[list[tuple], list[tuple], list[t
         qn = f"{owner}.{m.group(1)}" if owner else (f"{ns}.{m.group(1)}" if ns else m.group(1))
         symbols.append((m.group(1), qn, "cs_method", ln, end_ln, f"{m.group(1)}({m.group(2).strip()})", ""))
 
-    refs = _extract_brace_lang_refs(masked, symbols, class_kinds=("cs_type",), method_kinds=("cs_method",))
+    refs = _extract_brace_lang_refs(masked, symbols, class_kinds=("cs_type",), method_kinds=("cs_method",), extract_type_refs=True)
     return symbols, edges, refs, ns or Path(rel).name
 
 
@@ -777,7 +894,7 @@ def _parse_go(rel: str, text: str) -> tuple[list[tuple], list[tuple], list[tuple
         ln = text[: m.start()].count("\n") + 1
         end_ln = _find_brace_end_line(masked, ln)
         symbols.append((m.group(1), f"{pkg}.{m.group(1)}", "go_func", ln, end_ln, f"func {m.group(1)}({m.group(2).strip()})", ""))
-    refs = _extract_brace_lang_refs(masked, symbols, class_kinds=("go_type",), method_kinds=("go_func",))
+    refs = _extract_brace_lang_refs(masked, symbols, class_kinds=("go_type",), method_kinds=("go_func",), extract_type_refs=True)
     return symbols, edges, refs, pkg
 
 
@@ -1111,6 +1228,17 @@ def _insert_symbols_edges(
 
 
 _LAST_REFRESH_CACHE: dict[tuple[str, str], tuple[float, str]] = {}
+_REPO_LOCKS_GUARD = threading.Lock()
+_REPO_LOCKS: dict[tuple[str, str], threading.Lock] = {}
+
+
+def _get_repo_lock(cache_key: tuple[str, str]) -> threading.Lock:
+    with _REPO_LOCKS_GUARD:
+        lock = _REPO_LOCKS.get(cache_key)
+        if lock is None:
+            lock = threading.Lock()
+            _REPO_LOCKS[cache_key] = lock
+        return lock
 
 
 def _targets_stale(root_p: Path, conn: sqlite3.Connection, check_paths: list[str] | None) -> bool:
@@ -1135,6 +1263,30 @@ def _targets_stale(root_p: Path, conn: sqlite3.Connection, check_paths: list[str
     return False
 
 
+def _try_open_cached_ro(
+    root_p: Path,
+    db_p: Path,
+    cache_key: tuple[str, str],
+    cfg_hash: str,
+    ttl_sec: float,
+    check_paths: list[str] | None,
+) -> sqlite3.Connection | None:
+    if ttl_sec <= 0.0 or not db_p.is_file():
+        return None
+    cached = _LAST_REFRESH_CACHE.get(cache_key)
+    if cached is None or (time.monotonic() - cached[0]) >= ttl_sec or cached[1] != cfg_hash:
+        return None
+    try:
+        ro_conn = sqlite3.connect(f"file:{db_p}?mode=ro", uri=True)
+        ro_conn.row_factory = sqlite3.Row
+        if not _targets_stale(root_p, ro_conn, check_paths):
+            return ro_conn
+        ro_conn.close()
+    except sqlite3.Error:
+        pass
+    return None
+
+
 def open_readonly_or_refresh(
     root: Path | str | None = None,
     db_path: Path | str | None = None,
@@ -1146,23 +1298,20 @@ def open_readonly_or_refresh(
     cfg = load_config(root_p)
     db_p = resolve_db_path(root_p, db_path)
     cache_key = (str(root_p), str(db_p))
-    need_refresh = True
+    cfg_hash = config_fingerprint(cfg)
 
-    if ttl_sec > 0.0 and db_p.is_file():
-        cached = _LAST_REFRESH_CACHE.get(cache_key)
-        cfg_hash = config_fingerprint(cfg)
-        if cached is not None and (time.monotonic() - cached[0]) < ttl_sec and cached[1] == cfg_hash:
-            try:
-                ro_conn = sqlite3.connect(f"file:{db_p}?mode=ro", uri=True)
-                ro_conn.row_factory = sqlite3.Row
-                if not _targets_stale(root_p, ro_conn, check_paths):
-                    return root_p, cfg, ro_conn
-                ro_conn.close()
-            except sqlite3.Error:
-                pass
+    ro_conn = _try_open_cached_ro(root_p, db_p, cache_key, cfg_hash, ttl_sec, check_paths)
+    if ro_conn is not None:
+        return root_p, cfg, ro_conn
 
-    if need_refresh:
+    # Per-repo lock: parallel requests to DIFFERENT repos build concurrently,
+    # while concurrent requests to the SAME repo serialize cleanly and reuse the built index.
+    with _get_repo_lock(cache_key):
+        ro_conn = _try_open_cached_ro(root_p, db_p, cache_key, cfg_hash, ttl_sec, check_paths)
+        if ro_conn is not None:
+            return root_p, cfg, ro_conn
         build_or_update_index(root_p, db_p, force=False)
+
     conn = sqlite3.connect(f"file:{db_p}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     return root_p, cfg, conn

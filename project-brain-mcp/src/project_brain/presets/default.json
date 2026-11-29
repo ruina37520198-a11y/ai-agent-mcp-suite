@@ -26,7 +26,22 @@
       ".turbo",
       ".cache",
       ".project-brain",
-      "coverage"
+      "coverage",
+      "vendor"
+    ],
+    "exclude_globs": [
+      "**/public/language/**",
+      "**/res/i18n/**",
+      "**/i18n/**/*.json",
+      "**/locales/**/*.json",
+      "**/locale/**/*.json",
+      "**/translations/**/*.json",
+      "**/package-lock.json",
+      "**/yarn.lock",
+      "**/pnpm-lock.yaml",
+      "**/*.min.js",
+      "**/*.bundle.js",
+      "**/*.map"
     ],
     "extensions": [
       ".py",

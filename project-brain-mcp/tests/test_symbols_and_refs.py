@@ -292,6 +292,79 @@ class SymbolsAndRefsTests(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_v030_js_commonjs_ts_multiline_go_type_refs_and_locale_skip(self):
+        # 1) JS CommonJS property-assigned functions (NodeBB style)
+        self._put(
+            "web/email.js",
+            "const UserEmail = module.exports;\n"
+            "UserEmail.sendValidationEmail = async function (uid, options) {\n"
+            "  return uid;\n"
+            "};\n"
+            "exports.helperCheck = (x) => {\n"
+            "  return x > 0;\n"
+            "};\n",
+        )
+        # 2) TS multiline method with modifiers and inline object type param (Tutanota style)
+        self._put(
+            "web/download.ts",
+            "export class DesktopDownloadManager {\n"
+            "  private readonly _net: DesktopNetworkClient\n"
+            "  async downloadNative(\n"
+            "    sourceUrl: string,\n"
+            "    headers: {\n"
+            "      v: string\n"
+            "    },\n"
+            "  ): Promise<void> {\n"
+            "    return this._net.request(sourceUrl)\n"
+            "  }\n"
+            "}\n",
+        )
+        # 3) Go struct type references across fields & function params (Flipt style)
+        self._put(
+            "pkg/config/cache.go",
+            "package config\n\n"
+            "type CacheConfig struct {\n"
+            "    Redis RedisCacheConfig\n"
+            "}\n\n"
+            "type RedisCacheConfig struct {\n"
+            "    Host string\n"
+            "}\n",
+        )
+        self._put(
+            "pkg/cache/client.go",
+            "package cache\n\n"
+            "func NewClient(cfg config.RedisCacheConfig) error {\n"
+            "    _ = RedisCacheConfig{}\n"
+            "    return nil\n"
+            "}\n",
+        )
+        # 4) Bulk locale JSON should be excluded by default exclude_globs
+        self._put("public/language/en-GB/global.json", '{"hello": "world"}\n')
+        self._put("locales/zh-TW/messages.json", '{"ok": "好"}\n')
+
+        sym_js = find_symbol(self.root, "UserEmail.sendValidationEmail", include_body=True)
+        self.assertEqual(sym_js["count"], 1)
+        self.assertIn("return uid", sym_js["matches"][0]["body"])
+        sym_exp = find_symbol(self.root, "helperCheck")
+        self.assertEqual(sym_exp["count"], 1)
+
+        sym_ts = find_symbol(self.root, "DesktopDownloadManager.downloadNative", include_body=True)
+        self.assertEqual(sym_ts["count"], 1)
+        self.assertIn("this._net.request", sym_ts["matches"][0]["body"])
+
+        refs_go = find_references(self.root, "RedisCacheConfig", definition_file="pkg/config/cache.go")
+        ref_files = {r["file_path"] for r in refs_go["references"]}
+        self.assertIn("pkg/config/cache.go", ref_files)
+        self.assertIn("pkg/cache/client.go", ref_files)
+
+        _, _, conn = open_readonly_or_refresh(self.root)
+        try:
+            paths = {r[0] for r in conn.execute("SELECT path FROM files").fetchall()}
+        finally:
+            conn.close()
+        self.assertNotIn("public/language/en-GB/global.json", paths)
+        self.assertNotIn("locales/zh-TW/messages.json", paths)
+
 
 if __name__ == "__main__":
     unittest.main()

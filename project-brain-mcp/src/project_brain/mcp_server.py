@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import Future, ThreadPoolExecutor
 import copy
 import json
 import os
 from pathlib import Path
 import sys
+import threading
 from typing import Any
 
 from project_brain import BrainError, __version__
@@ -35,7 +37,16 @@ def _default_refresh_ttl() -> float:
         return 3.0
 
 
+def _default_mcp_workers() -> int:
+    raw = os.environ.get("PROJECT_BRAIN_MCP_WORKERS", "4").strip()
+    try:
+        return max(1, min(16, int(raw)))
+    except ValueError:
+        return 4
+
+
 _MCP_REFRESH_TTL_SEC = _default_refresh_ttl()
+_MCP_MAX_WORKERS = _default_mcp_workers()
 
 _ROOT_PROP = {
     "type": "string",
@@ -574,17 +585,38 @@ def serve_stdio(root: Path | None = None, *, db_path: Path | None = None) -> int
     root_p = resolve_root(root)
     stdin_buf = sys.stdin.buffer
     stdout_buf = sys.stdout.buffer
-    while True:
-        try:
-            msg, mode = _read_next_message(stdin_buf)
-        except Exception as exc:
-            print(f"[project-brain-mcp] read error: {exc}", file=sys.stderr, flush=True)
-            break
-        if msg is None:
-            break
-        resp = handle_message(root_p, msg, db_path=db_path)
-        if resp is not None:
+    write_lock = threading.Lock()
+    workers = _MCP_MAX_WORKERS
+
+    def _emit(resp: dict[str, Any] | None, mode: str) -> None:
+        if resp is None:
+            return
+        with write_lock:
             _write_message(stdout_buf, resp, mode)
+
+    def _run_and_emit(msg_obj: dict[str, Any], mode: str) -> None:
+        resp = handle_message(root_p, msg_obj, db_path=db_path)
+        _emit(resp, mode)
+
+    pending: list[Future[None]] = []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        while True:
+            try:
+                msg, mode = _read_next_message(stdin_buf)
+            except Exception as exc:
+                print(f"[project-brain-mcp] read error: {exc}", file=sys.stderr, flush=True)
+                break
+            if msg is None:
+                break
+            method = msg.get("method", "")
+            # Keep handshake / notifications synchronous; dispatch tool calls concurrently
+            if workers <= 1 or method in ("initialize", "notifications/initialized"):
+                _run_and_emit(msg, mode)
+            else:
+                pending = [f for f in pending if not f.done()]
+                pending.append(pool.submit(_run_and_emit, msg, mode))
+        for fut in pending:
+            fut.result()
     return 0
 
 
