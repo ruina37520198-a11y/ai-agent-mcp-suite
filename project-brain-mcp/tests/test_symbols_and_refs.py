@@ -365,6 +365,39 @@ class SymbolsAndRefsTests(unittest.TestCase):
         self.assertNotIn("public/language/en-GB/global.json", paths)
         self.assertNotIn("locales/zh-TW/messages.json", paths)
 
+    def test_v040_instanceof_constants_enums_and_batch_queries(self):
+        from project_brain.briefing import query_code_graph
+
+        self._put("src/consts.py", "MODULE_INFO = {'a': 1}\n")
+        self._put(
+            "web/errors.ts",
+            "export const UPDATE_SELECTED_SPACE = 'space';\n"
+            "export enum SpaceMode { Home = 1 }\n"
+            "export class KeyInvalidError extends Error {}\n"
+            "export function handleErr(e: unknown) {\n"
+            "  if (e instanceof KeyInvalidError) { return true; }\n"
+            "  return false;\n"
+            "}\n",
+        )
+        self._put(
+            "pkg/auth/errors.go",
+            "package auth\n\n"
+            "const (\n"
+            "\tErrorAuthenticationFail = 40\n"
+            ")\n",
+        )
+
+        cg = query_code_graph(self.root, queries=["MODULE_INFO", "UPDATE_SELECTED_SPACE", "ErrorAuthenticationFail"])
+        self.assertEqual(cg["count"], 3)
+        self.assertTrue(any(s["name"] == "MODULE_INFO" for s in cg["results"][0]["symbols"]))
+        self.assertTrue(any(s["name"] == "UPDATE_SELECTED_SPACE" for s in cg["results"][1]["symbols"]))
+        self.assertTrue(any(s["name"] == "ErrorAuthenticationFail" for s in cg["results"][2]["symbols"]))
+
+        refs_batch = find_references(self.root, name_paths=["KeyInvalidError", "Engine.reset"])
+        self.assertEqual(refs_batch["count"], 2)
+        key_refs = refs_batch["results"][0]["references"]
+        self.assertTrue(any(r["file_path"] == "web/errors.ts" and r["ref_kind"] == "type_ref" for r in key_refs))
+
 
 if __name__ == "__main__":
     unittest.main()

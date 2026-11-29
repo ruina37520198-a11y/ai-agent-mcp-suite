@@ -406,62 +406,78 @@ def get_edit_brief(
         conn.close()
 
 
+def _query_code_graph_in_conn(
+    conn: sqlite3.Connection,
+    q: str,
+    *,
+    kind: str = "auto",
+    limit: int = 15,
+) -> dict[str, Any]:
+    like_q = f"%{q}%"
+    bucket_limit = max(5, min(limit, 10)) if kind == "auto" else limit
+    sym_rows: list[dict[str, Any]] = []
+    edge_rows: list[dict[str, Any]] = []
+    api_rows: list[dict[str, Any]] = []
+
+    if kind in ("auto", "symbol", "file"):
+        rows = conn.execute(
+            "SELECT file_path, name, qualname, kind, lineno, signature, doc_summary FROM symbols "
+            "WHERE name LIKE ? OR qualname LIKE ? OR file_path LIKE ? ORDER BY file_path, lineno LIMIT ?",
+            (like_q, like_q, like_q, bucket_limit),
+        ).fetchall()
+        sym_rows = [dict(r) for r in rows]
+
+    if kind in ("auto", "dependents", "file", "tests"):
+        sql = "SELECT src_file, dst_target, kind, lineno FROM edges WHERE dst_target LIKE ? OR src_file LIKE ?"
+        params: list[Any] = [like_q, like_q]
+        if kind == "tests":
+            sql += " AND kind='test_covers'"
+        sql += " ORDER BY src_file, lineno LIMIT ?"
+        params.append(bucket_limit)
+        edge_rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+    if kind in ("auto", "api") or q.startswith("/"):
+        api_rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT src_file, dst_target, kind, lineno FROM edges "
+                "WHERE kind IN ('api_route','api_call') AND (dst_target LIKE ? OR src_file LIKE ?) "
+                "ORDER BY dst_target, kind, src_file LIMIT ?",
+                (like_q, like_q, bucket_limit),
+            ).fetchall()
+        ]
+
+    return {
+        "query": q,
+        "kind": kind,
+        "symbols": sym_rows,
+        "edges": edge_rows,
+        "api_links": api_rows,
+    }
+
+
 def query_code_graph(
     root: Path | str | None,
-    query: str,
+    query: str = "",
     *,
+    queries: list[str] | None = None,
     kind: str = "auto",
     limit: int = 15,
     ttl_sec: float = 0.0,
     db_path: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Query symbols, reverse dependents, tests, or API route links in the code graph."""
-    q = query.strip()
-    if not q:
-        raise BrainError("query must not be empty")
+    """Query symbols, reverse dependents, tests, or API route links in the code graph (supports batch queries)."""
+    batch = [str(x).strip() for x in (queries or []) if str(x).strip()]
+    q = (query or "").strip()
+    if not batch and not q:
+        raise BrainError("query or queries must not be empty")
     _, _, conn = open_readonly_or_refresh(root, db_path, ttl_sec=ttl_sec)
     try:
-        like_q = f"%{q}%"
-        bucket_limit = max(5, min(limit, 10)) if kind == "auto" else limit
-        sym_rows: list[dict[str, Any]] = []
-        edge_rows: list[dict[str, Any]] = []
-        api_rows: list[dict[str, Any]] = []
-
-        if kind in ("auto", "symbol", "file"):
-            rows = conn.execute(
-                "SELECT file_path, name, qualname, kind, lineno, signature, doc_summary FROM symbols "
-                "WHERE name LIKE ? OR qualname LIKE ? OR file_path LIKE ? ORDER BY file_path, lineno LIMIT ?",
-                (like_q, like_q, like_q, bucket_limit),
-            ).fetchall()
-            sym_rows = [dict(r) for r in rows]
-
-        if kind in ("auto", "dependents", "file", "tests"):
-            sql = "SELECT src_file, dst_target, kind, lineno FROM edges WHERE dst_target LIKE ? OR src_file LIKE ?"
-            params: list[Any] = [like_q, like_q]
-            if kind == "tests":
-                sql += " AND kind='test_covers'"
-            sql += " ORDER BY src_file, lineno LIMIT ?"
-            params.append(bucket_limit)
-            edge_rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
-
-        if kind in ("auto", "api") or q.startswith("/"):
-            api_rows = [
-                dict(r)
-                for r in conn.execute(
-                    "SELECT src_file, dst_target, kind, lineno FROM edges "
-                    "WHERE kind IN ('api_route','api_call') AND (dst_target LIKE ? OR src_file LIKE ?) "
-                    "ORDER BY dst_target, kind, src_file LIMIT ?",
-                    (like_q, like_q, bucket_limit),
-                ).fetchall()
-            ]
-
-        return {
-            "query": q,
-            "kind": kind,
-            "symbols": sym_rows,
-            "edges": edge_rows,
-            "api_links": api_rows,
-        }
+        if batch:
+            per_lim = max(3, min(limit, 8))
+            results = [_query_code_graph_in_conn(conn, item, kind=kind, limit=per_lim) for item in batch[:12]]
+            return {"queries": batch[:12], "kind": kind, "count": len(results), "results": results}
+        return _query_code_graph_in_conn(conn, q, kind=kind, limit=limit)
     finally:
         conn.close()
 
@@ -994,8 +1010,9 @@ def _find_references_in_conn(
 
 def find_references(
     root: Path | str | None,
-    name_path: str,
+    name_path: str = "",
     *,
+    name_paths: list[str] | None = None,
     definition_file: str = "",
     relative_path: str = "",
     include_snippets: bool = True,
@@ -1003,15 +1020,35 @@ def find_references(
     ttl_sec: float = 0.0,
     db_path: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Find caller-qualified references to a symbol, including dynamic patch.object/getattr string refs."""
+    """Find caller-qualified references to one or more symbols (supports batch name_paths and dynamic/type refs)."""
+    batch = [str(x).strip() for x in (name_paths or []) if str(x).strip()]
+    single = (name_path or "").strip()
+    if not batch and not single:
+        raise BrainError("name_path or name_paths must not be empty")
     chk = [p for p in (definition_file, relative_path) if p.strip()] or None
     root_p, cfg, conn = open_readonly_or_refresh(root, db_path, ttl_sec=ttl_sec, check_paths=chk)
     try:
+        if batch:
+            per_lim = max(3, min(limit, 12))
+            results = [
+                _find_references_in_conn(
+                    root_p,
+                    cfg,
+                    conn,
+                    item,
+                    definition_file=definition_file,
+                    relative_path=relative_path,
+                    include_snippets=include_snippets,
+                    limit=per_lim,
+                )
+                for item in batch[:10]
+            ]
+            return {"queries": batch[:10], "count": len(results), "results": results}
         return _find_references_in_conn(
             root_p,
             cfg,
             conn,
-            name_path,
+            single,
             definition_file=definition_file,
             relative_path=relative_path,
             include_snippets=include_snippets,

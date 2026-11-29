@@ -33,6 +33,11 @@ JS_PROP_FN_RE = re.compile(
     r"^\s*([A-Za-z_$][A-Za-z0-9_$.]*)\.([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?(?:function(?:\s+[A-Za-z_$][A-Za-z0-9_$]*)?\s*\(([^)]*)\)|\(([^)]*)\)\s*=>)"
 )
 JS_CLASS_RE = re.compile(r"(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+([A-Za-z_$][A-Za-z0-9_$]*)")
+JS_ENUM_RE = re.compile(r"(?:export\s+)?(?:const\s+)?enum\s+([A-Za-z_$][A-Za-z0-9_$]*)")
+JS_CONST_VAL_RE = re.compile(r"^\s*(?:export\s+)?const\s+([A-Z][A-Z0-9_]{2,})\s*=")
+PY_CONST_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{2,}$")
+GO_CONST_DECL_RE = re.compile(r"^[ \t]*(?:const|var)\s+([A-Z][A-Za-z0-9_]{2,})\b", re.MULTILINE)
+GO_BLOCK_CONST_RE = re.compile(r"^\t([A-Z][A-Za-z0-9_]{2,})\s*(?:=|[A-Za-z_])", re.MULTILINE)
 JS_IMPORT_RE = re.compile(r"""(?:import\s+.*?\s+from\s+|require\s*\(\s*)['"]([^'"]+)['"]""")
 JS_API_CALL_RE = re.compile(r"""(?:fetch|axios\.[a-z]+|EventSource|WebSocket)\s*\(\s*[`'"]([^`'"]*?/(?:api|v\d+|vt)/[^`'"$?]+)""")
 JS_API_LIT_RE = re.compile(r"""[`'"](/(?:api|v\d+|vt)/[A-Za-z0-9_./${}-]+)[`'"]""")
@@ -193,65 +198,62 @@ def _iter_repo_files(root_p: Path, cfg: dict[str, Any]) -> list[tuple[str, Path]
         return any(cand_cf == sp or cand_cf.startswith(sp + "/") or sp.startswith(cand_cf + "/") for sp in trusted_subpaths)
 
     found: list[tuple[str, Path]] = []
-    for dirpath, dirnames, filenames in os.walk(root_p, followlinks=False):
-        dp = Path(dirpath)
+
+    def _walk_dir(dp: Path, rel_dir: str) -> None:
         try:
-            resolved_dp = dp.resolve()
-            if not resolved_dp.is_relative_to(root_p):
-                dirnames[:] = []
-                continue
+            entries = sorted(os.scandir(dp), key=lambda e: e.name)
         except OSError:
-            dirnames[:] = []
-            continue
-
-        rel_dir = resolved_dp.relative_to(root_p).as_posix()
-        kept_dirs: list[str] = []
-        for d in sorted(dirnames):
-            sub_p = dp / d
+            return
+        subdirs: list[tuple[Path, str]] = []
+        for entry in entries:
+            name = entry.name
             try:
-                if sub_p.is_symlink() or not sub_p.resolve().is_relative_to(root_p):
+                if entry.is_symlink():
                     continue
+                is_dir = entry.is_dir(follow_symlinks=False)
             except OSError:
                 continue
-            d_cf = d.casefold()
-            if d_cf in exclude_dirs:
-                continue
-            cand = d if rel_dir == "." else f"{rel_dir}/{d}"
-            cand_cf = cand.casefold()
-
-            if d.startswith("."):
-                if rel_dir == ".":
-                    if d_cf not in trusted_dot_roots:
+            if is_dir:
+                d_cf = name.casefold()
+                if d_cf in exclude_dirs:
+                    continue
+                cand = name if rel_dir == "." else f"{rel_dir}/{name}"
+                cand_cf = cand.casefold()
+                if name.startswith("."):
+                    if rel_dir == ".":
+                        if d_cf not in trusted_dot_roots:
+                            continue
+                    elif not _is_trusted_nested_dot_dir(cand_cf):
                         continue
-                elif not _is_trusted_nested_dot_dir(cand_cf):
+                elif rel_dir == "." and include_roots and d_cf not in include_roots:
                     continue
-            elif rel_dir == "." and include_roots and d_cf not in include_roots:
-                continue
-
-            if gi_rules and not d.startswith(".") and _is_gitignored(cand, True, gi_rules):
-                continue
-            kept_dirs.append(d)
-        dirnames[:] = kept_dirs
-
-        for fn in sorted(filenames):
-            full = dp / fn
-            try:
-                if full.is_symlink() or not full.resolve().is_relative_to(root_p):
+                if exclude_globs and match_any_glob(cand, exclude_globs):
                     continue
-                st = full.stat()
-            except OSError:
-                continue
-            if st.st_size > max_bytes:
-                continue
-            rel = fn if rel_dir == "." else f"{rel_dir}/{fn}"
-            ext = Path(fn).suffix.casefold()
-            if indexed_exts and ext not in indexed_exts:
-                continue
-            if exclude_globs and match_any_glob(rel, exclude_globs):
-                continue
-            if gi_rules and not rel.startswith(".") and _is_gitignored(rel, False, gi_rules):
-                continue
-            found.append((rel, full))
+                if gi_rules and not name.startswith(".") and _is_gitignored(cand, True, gi_rules):
+                    continue
+                subdirs.append((dp / name, cand))
+            else:
+                # Filter by extension and exclude_globs BEFORE stat() syscalls
+                dot_idx = name.rfind(".")
+                ext = name[dot_idx:].casefold() if dot_idx != -1 else ""
+                if indexed_exts and ext not in indexed_exts:
+                    continue
+                rel = name if rel_dir == "." else f"{rel_dir}/{name}"
+                if exclude_globs and match_any_glob(rel, exclude_globs):
+                    continue
+                if gi_rules and not rel.startswith(".") and _is_gitignored(rel, False, gi_rules):
+                    continue
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if st.st_size > max_bytes:
+                    continue
+                found.append((rel, dp / name))
+        for sub_dp, sub_rel in subdirs:
+            _walk_dir(sub_dp, sub_rel)
+
+    _walk_dir(root_p, ".")
     return found
 
 
@@ -421,54 +423,26 @@ def _match_ts_method_header(
     return None
 
 
+_BRACE_INSTANCEOF_RE = re.compile(r"\binstanceof\s+([A-Z][A-Za-z0-9_]{2,})\b")
+_HAS_UPPER_RE = re.compile(r"[A-Z]")
+_BRACE_MASK_RE = re.compile(
+    r"//[^\n]*|/\*[\s\S]*?\*/|\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`"
+)
+_NON_NL_RE = re.compile(r"[^\n]")
+
+
+def _mask_match(m: re.Match[str]) -> str:
+    s = m.group(0)
+    if "\n" in s:
+        return _NON_NL_RE.sub(" ", s)
+    return " " * len(s)
+
+
 def _strip_brace_comments_and_strings(lines: list[str]) -> list[str]:
-    """Mask // comments, /* ... */ blocks, and string literals while keeping 1:1 line correspondence."""
-    masked: list[str] = []
-    in_block = False
-    for raw in lines:
-        out: list[str] = []
-        i = 0
-        n = len(raw)
-        in_str = ""
-        while i < n:
-            ch = raw[i]
-            nxt = raw[i + 1] if i + 1 < n else ""
-            if in_block:
-                if ch == "*" and nxt == "/":
-                    in_block = False
-                    out.append("  ")
-                    i += 2
-                else:
-                    out.append(" ")
-                    i += 1
-                continue
-            if in_str:
-                if ch == "\\" and i + 1 < n:
-                    out.append("  ")
-                    i += 2
-                    continue
-                if ch == in_str:
-                    in_str = ""
-                out.append(" ")
-                i += 1
-                continue
-            if ch == "/" and nxt == "/":
-                out.append(" " * (n - i))
-                break
-            if ch == "/" and nxt == "*":
-                in_block = True
-                out.append("  ")
-                i += 2
-                continue
-            if ch in ('"', "'", "`"):
-                in_str = ch
-                out.append(" ")
-                i += 1
-                continue
-            out.append(ch)
-            i += 1
-        masked.append("".join(out))
-    return masked
+    """Mask // comments, /* ... */ blocks, and string literals in C-speed regex keeping 1:1 lines."""
+    if not lines:
+        return []
+    return _BRACE_MASK_RE.sub(_mask_match, "\n".join(lines)).split("\n")
 
 
 def _find_brace_end_line(masked_lines: list[str], start_lineno: int) -> int:
@@ -551,35 +525,45 @@ def _extract_brace_lang_refs(
         has_call_delim = "(" in line or "{" in line
         if not has_call_delim and not extract_type_refs:
             continue
-        if not has_call_delim and not any(ch.isupper() for ch in line):
+        has_upper = bool(_HAS_UPPER_RE.search(line))
+        if not has_call_delim and not has_upper:
             continue
         caller, owner_cls = _enclosing(ln)
         if has_call_delim:
-            for m in _BRACE_NEW_RE.finditer(line):
-                cls_n = m.group(1)
-                _add(caller, cls_n, cls_n, "new", ln)
+            if "new " in line:
+                for m in _BRACE_NEW_RE.finditer(line):
+                    cls_n = m.group(1)
+                    _add(caller, cls_n, cls_n, "new", ln)
             attr_spans: list[tuple[int, int]] = []
-            for m in _BRACE_ATTR_CALL_RE.finditer(line):
-                obj, fn = m.group(1), m.group(2)
-                attr_spans.append(m.span())
-                if obj in ("this", "self") and owner_cls:
-                    _add(caller, fn, f"{owner_cls}.{fn}", "method_call", ln)
-                else:
-                    _add(caller, fn, f"{obj}.{fn}", "attr_call", ln)
-            for m in _BRACE_BARE_CALL_RE.finditer(line):
-                pos = m.start(1)
-                if any(a <= pos < b for a, b in attr_spans):
-                    continue
-                fn = m.group(1)
-                if owner_cls and fn in class_methods.get(owner_cls, ()):
-                    _add(caller, fn, f"{owner_cls}.{fn}", "method_call", ln)
-                else:
-                    _add(caller, fn, fn, "call", ln)
-        if extract_type_refs:
-            for m in _BRACE_QUAL_TYPE_RE.finditer(line):
-                pkg_n, ty_n = m.group(1), m.group(2)
-                if ty_n not in _TYPE_REF_SKIP:
-                    _add(caller, ty_n, f"{pkg_n}.{ty_n}", "type_ref", ln)
+            if "." in line:
+                for m in _BRACE_ATTR_CALL_RE.finditer(line):
+                    obj, fn = m.group(1), m.group(2)
+                    attr_spans.append(m.span())
+                    if obj in ("this", "self") and owner_cls:
+                        _add(caller, fn, f"{owner_cls}.{fn}", "method_call", ln)
+                    else:
+                        _add(caller, fn, f"{obj}.{fn}", "attr_call", ln)
+            if "(" in line:
+                for m in _BRACE_BARE_CALL_RE.finditer(line):
+                    pos = m.start(1)
+                    if any(a <= pos < b for a, b in attr_spans):
+                        continue
+                    fn = m.group(1)
+                    if owner_cls and fn in class_methods.get(owner_cls, ()):
+                        _add(caller, fn, f"{owner_cls}.{fn}", "method_call", ln)
+                    else:
+                        _add(caller, fn, fn, "call", ln)
+        if extract_type_refs and has_upper:
+            if "." in line:
+                for m in _BRACE_QUAL_TYPE_RE.finditer(line):
+                    pkg_n, ty_n = m.group(1), m.group(2)
+                    if ty_n not in _TYPE_REF_SKIP:
+                        _add(caller, ty_n, f"{pkg_n}.{ty_n}", "type_ref", ln)
+            if "instanceof" in line:
+                for m in _BRACE_INSTANCEOF_RE.finditer(line):
+                    ty_n = m.group(1)
+                    if ty_n not in _TYPE_REF_SKIP:
+                        _add(caller, ty_n, ty_n, "type_ref", ln)
             if is_go:
                 if "{" in line:
                     for m in _GO_STRUCT_LIT_RE.finditer(line):
@@ -748,6 +732,12 @@ def _parse_python(root: Path, rel: str, text: str) -> tuple[list[tuple], list[tu
             args = [a.arg for a in node.args.args]
             sdoc = (ast.get_docstring(node) or "").splitlines()[:1]
             symbols.append((node.name, node.name, "function", node.lineno, getattr(node, "end_lineno", node.lineno), f"def {node.name}({', '.join(args)})", sdoc[0][:160] if sdoc else ""))
+        elif isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name) and PY_CONST_NAME_RE.match(tgt.id):
+                    symbols.append((tgt.id, tgt.id, "constant", node.lineno, getattr(node, "end_lineno", node.lineno), f"{tgt.id} = ...", ""))
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and PY_CONST_NAME_RE.match(node.target.id):
+            symbols.append((node.target.id, node.target.id, "constant", node.lineno, getattr(node, "end_lineno", node.lineno), f"{node.target.id}: ...", ""))
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -793,35 +783,54 @@ def _parse_web(rel: str, text: str) -> tuple[list[tuple], list[tuple], list[tupl
     class_spans: list[tuple[str, int, int]] = []
 
     for idx, line in enumerate(lines, 1):
-        m = JS_FUNC_RE.search(line)
-        if m:
-            end_ln = _find_brace_end_line(masked, idx)
-            symbols.append((m.group(1), m.group(1), "js_function", idx, end_ln, f"function {m.group(1)}({m.group(2).strip()})", ""))
-        m2 = JS_CONST_FN_RE.search(line)
-        if m2:
-            params = (m2.group(2) if m2.group(2) is not None else (m2.group(3) or "")).strip()
-            end_ln = _find_brace_end_line(masked, idx)
-            symbols.append((m2.group(1), m2.group(1), "js_function", idx, end_ln, f"const {m2.group(1)} = ({params}) =>", ""))
-        mp = JS_PROP_FN_RE.match(line)
-        if mp and mp.group(2) not in _REF_SKIP_NAMES:
-            owner_raw, fn_name = mp.group(1), mp.group(2)
-            params = (mp.group(3) if mp.group(3) is not None else (mp.group(4) or "")).strip()
-            qn = fn_name if owner_raw in ("exports", "module.exports") else f"{owner_raw}.{fn_name}"
-            end_ln = _find_brace_end_line(masked, idx)
-            symbols.append((fn_name, qn, "js_function", idx, end_ln, f"{qn}({params})", ""))
-        mc = JS_CLASS_RE.search(line)
-        if mc:
-            end_ln = _find_brace_end_line(masked, idx)
-            symbols.append((mc.group(1), mc.group(1), "js_class", idx, end_ln, f"class {mc.group(1)}", ""))
-            class_spans.append((mc.group(1), idx, end_ln))
-        for mi in JS_IMPORT_RE.finditer(line):
-            edges.append((mi.group(1), "js_import", idx))
-        for ma in JS_API_CALL_RE.finditer(line):
-            edges.append((ma.group(1).split("?")[0], "api_call", idx))
-        for ml in JS_API_LIT_RE.finditer(line):
-            edges.append((ml.group(1).split("?")[0], "api_call", idx))
-        for mk in I18N_KEY_RE.finditer(line):
-            edges.append((mk.group(1), "i18n_key", idx))
+        if not line or line.isspace():
+            continue
+        if "function" in line:
+            m = JS_FUNC_RE.search(line)
+            if m:
+                end_ln = _find_brace_end_line(masked, idx)
+                symbols.append((m.group(1), m.group(1), "js_function", idx, end_ln, f"function {m.group(1)}({m.group(2).strip()})", ""))
+        if "=" in line:
+            if "=>" in line or "function" in line:
+                m2 = JS_CONST_FN_RE.search(line)
+                if m2:
+                    params = (m2.group(2) if m2.group(2) is not None else (m2.group(3) or "")).strip()
+                    end_ln = _find_brace_end_line(masked, idx)
+                    symbols.append((m2.group(1), m2.group(1), "js_function", idx, end_ln, f"const {m2.group(1)} = ({params}) =>", ""))
+                elif "." in line:
+                    mp = JS_PROP_FN_RE.match(line)
+                    if mp and mp.group(2) not in _REF_SKIP_NAMES:
+                        owner_raw, fn_name = mp.group(1), mp.group(2)
+                        params = (mp.group(3) if mp.group(3) is not None else (mp.group(4) or "")).strip()
+                        qn = fn_name if owner_raw in ("exports", "module.exports") else f"{owner_raw}.{fn_name}"
+                        end_ln = _find_brace_end_line(masked, idx)
+                        symbols.append((fn_name, qn, "js_function", idx, end_ln, f"{qn}({params})", ""))
+            elif "const " in line:
+                mcv = JS_CONST_VAL_RE.match(line)
+                if mcv:
+                    symbols.append((mcv.group(1), mcv.group(1), "constant", idx, idx, f"const {mcv.group(1)}", ""))
+        if "class " in line:
+            mc = JS_CLASS_RE.search(line)
+            if mc:
+                end_ln = _find_brace_end_line(masked, idx)
+                symbols.append((mc.group(1), mc.group(1), "js_class", idx, end_ln, f"class {mc.group(1)}", ""))
+                class_spans.append((mc.group(1), idx, end_ln))
+        if "enum " in line:
+            me = JS_ENUM_RE.search(line)
+            if me:
+                end_ln = _find_brace_end_line(masked, idx)
+                symbols.append((me.group(1), me.group(1), "js_enum", idx, end_ln, f"enum {me.group(1)}", ""))
+        if "from " in line or "require(" in line or "require (" in line:
+            for mi in JS_IMPORT_RE.finditer(line):
+                edges.append((mi.group(1), "js_import", idx))
+        if "/api/" in line or "/vt/" in line or "/v1/" in line or "/v2/" in line:
+            for ma in JS_API_CALL_RE.finditer(line):
+                edges.append((ma.group(1).split("?")[0], "api_call", idx))
+            for ml in JS_API_LIT_RE.finditer(line):
+                edges.append((ml.group(1).split("?")[0], "api_call", idx))
+        if "i18n" in line or "t(" in line or "t (" in line:
+            for mk in I18N_KEY_RE.finditer(line):
+                edges.append((mk.group(1), "i18n_key", idx))
 
     for cls_name, c_start, c_end in class_spans:
         ln = c_start + 1
@@ -894,6 +903,19 @@ def _parse_go(rel: str, text: str) -> tuple[list[tuple], list[tuple], list[tuple
         ln = text[: m.start()].count("\n") + 1
         end_ln = _find_brace_end_line(masked, ln)
         symbols.append((m.group(1), f"{pkg}.{m.group(1)}", "go_func", ln, end_ln, f"func {m.group(1)}({m.group(2).strip()})", ""))
+    seen_consts: set[str] = set()
+    for m in GO_CONST_DECL_RE.finditer(text):
+        cname = m.group(1)
+        if cname not in seen_consts:
+            seen_consts.add(cname)
+            ln = text[: m.start()].count("\n") + 1
+            symbols.append((cname, f"{pkg}.{cname}", "go_const", ln, ln, f"const {cname}", ""))
+    for m in GO_BLOCK_CONST_RE.finditer(text):
+        cname = m.group(1)
+        if cname not in seen_consts:
+            seen_consts.add(cname)
+            ln = text[: m.start()].count("\n") + 1
+            symbols.append((cname, f"{pkg}.{cname}", "go_const", ln, ln, f"const {cname}", ""))
     refs = _extract_brace_lang_refs(masked, symbols, class_kinds=("go_type",), method_kinds=("go_func",), extract_type_refs=True)
     return symbols, edges, refs, pkg
 

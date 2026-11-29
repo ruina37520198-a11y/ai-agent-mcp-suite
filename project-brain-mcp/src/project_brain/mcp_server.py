@@ -89,15 +89,23 @@ _BASE_TOOLS = [
     },
     {
         "name": "brain_code_graph",
-        "description": "Query symbols, reverse callers/importers, API routes <-> frontend callers, and covering tests.",
+        "description": (
+            "Query symbols (including constants/enums), reverse callers/importers, API routes <-> frontend callers, and covering tests. "
+            "Prefer `queries` array to batch-query multiple symbols/files in ONE call."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "query": {"type": "string"},
+                "query": {"type": "string", "default": ""},
+                "queries": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Batch list of symbol/file/route queries to look up in ONE call.",
+                },
                 "kind": {"type": "string", "enum": ["auto", "symbol", "file", "dependents", "tests", "api"], "default": "auto"},
                 "limit": {"type": "integer", "default": 15},
             },
-            "required": ["query"],
+            "required": [],
         },
     },
     {
@@ -149,19 +157,25 @@ _BASE_TOOLS = [
     {
         "name": "brain_find_references",
         "description": (
-            "Find caller-qualified references/usages of a symbol across files, ranked by qualifier & import-graph confidence "
-            "(also catches dynamic string refs such as patch.object / monkeypatch.setattr / getattr)."
+            "Find caller-qualified references/usages of one or more symbols across files, ranked by qualifier & import-graph confidence "
+            "(also catches dynamic string refs like patch.object/monkeypatch/getattr, Go/TS type refs, and JS/TS instanceof). "
+            "Prefer `name_paths` array to batch-lookup references for multiple symbols in ONE call."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "name_path": {"type": "string", "description": "Target symbol name or Class.method path."},
+                "name_path": {"type": "string", "default": "", "description": "Single target symbol name or Class.method path."},
+                "name_paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Batch list of symbol names or Class.method paths to find references for in ONE call.",
+                },
                 "definition_file": {"type": "string", "default": "", "description": "Optional defining file to sharpen import-graph confidence."},
                 "relative_path": {"type": "string", "default": "", "description": "Optional search scope file or folder."},
                 "include_snippets": {"type": "boolean", "default": True},
                 "limit": {"type": "integer", "default": 20},
             },
-            "required": ["name_path"],
+            "required": [],
         },
     },
     {
@@ -412,6 +426,7 @@ def _dispatch_tool(root: Path, db_path: Path | None, name: str, args: dict[str, 
         return query_code_graph(
             target_root,
             str(args.get("query", "")),
+            queries=args.get("queries") or None,
             kind=str(args.get("kind", "auto")),
             limit=int(args.get("limit", 15)),
             db_path=target_db,
@@ -445,6 +460,7 @@ def _dispatch_tool(root: Path, db_path: Path | None, name: str, args: dict[str, 
         return find_references(
             target_root,
             str(args.get("name_path", "")),
+            name_paths=args.get("name_paths") or None,
             definition_file=str(args.get("definition_file", "")),
             relative_path=str(args.get("relative_path", "")),
             include_snippets=bool(args.get("include_snippets", True)),
