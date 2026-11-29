@@ -331,78 +331,71 @@ def _serialize_with_budget(payload: dict[str, Any], max_response_chars: int) -> 
     }
     trimmed["_truncated"] = trunc_info
 
-    # 1) Shrink contract_excerpts bodies, then drop trailing excerpts if needed
+    def _over() -> bool:
+        return len(_dump_compact(trimmed)) > max_response_chars
+
+    def _trim_body(obj: Any, cap: int = 240, keep: int = 200) -> None:
+        if isinstance(obj, dict) and isinstance(obj.get("body"), str) and len(obj["body"]) > cap:
+            obj["body"] = obj["body"][:keep] + "\n...[budget-trimmed]"
+
+    def _pop_until_fit(lst: Any, min_keep: int = 1) -> None:
+        if isinstance(lst, list):
+            while len(lst) > min_keep and _over():
+                lst.pop()
+
+    # 1) Shrink contract_excerpts, code_impact, and bundled symbol_details
     excerpts = trimmed.get("contract_excerpts")
     if isinstance(excerpts, list) and excerpts:
         for ex in excerpts:
-            if isinstance(ex, dict) and isinstance(ex.get("body"), str) and len(ex["body"]) > 240:
-                ex["body"] = ex["body"][:200] + "\n...[budget-trimmed]"
-        while len(excerpts) > 1 and len(_dump_compact(trimmed)) > max_response_chars:
-            excerpts.pop()
-        if len(excerpts) == 1 and len(_dump_compact(trimmed)) > max_response_chars:
-            if isinstance(excerpts[0], dict) and "body" in excerpts[0]:
-                excerpts[0]["body"] = str(excerpts[0]["body"])[:120] + "...[budget-trimmed]"
+            _trim_body(ex)
+        _pop_until_fit(excerpts, 1)
+        if len(excerpts) == 1 and _over() and isinstance(excerpts[0], dict) and "body" in excerpts[0]:
+            excerpts[0]["body"] = str(excerpts[0]["body"])[:120] + "...[budget-trimmed]"
 
-    # 2) Shrink code_impact lists
     impacts = trimmed.get("code_impact")
-    if isinstance(impacts, list) and len(_dump_compact(trimmed)) > max_response_chars:
+    if isinstance(impacts, list) and _over():
         for cap in (8, 4, 2):
-            if len(_dump_compact(trimmed)) <= max_response_chars:
+            if not _over():
                 break
             for item in impacts:
-                if not isinstance(item, dict):
-                    continue
-                for k in ("symbols", "depends_on", "imported_by", "cross_language_api_peers", "api_endpoints"):
-                    if isinstance(item.get(k), list) and len(item[k]) > cap:
-                        item[k] = item[k][:cap]
+                if isinstance(item, dict):
+                    for k in ("symbols", "depends_on", "imported_by", "cross_language_api_peers", "api_endpoints"):
+                        if isinstance(item.get(k), list) and len(item[k]) > cap:
+                            item[k] = item[k][:cap]
 
-    # 2.5) Shrink bundled symbol_details bodies & references
     sym_details = trimmed.get("symbol_details")
-    if isinstance(sym_details, list) and len(_dump_compact(trimmed)) > max_response_chars:
+    if isinstance(sym_details, list) and _over():
         for sd in sym_details:
-            if not isinstance(sd, dict):
-                continue
-            for m in sd.get("definitions") or []:
-                if isinstance(m, dict) and isinstance(m.get("body"), str) and len(m["body"]) > 240:
-                    m["body"] = m["body"][:200] + "\n...[budget-trimmed]"
-            if isinstance(sd.get("references"), list) and len(sd["references"]) > 5:
-                sd["references"] = sd["references"][:5]
-        while len(sym_details) > 1 and len(_dump_compact(trimmed)) > max_response_chars:
-            sym_details.pop()
+            if isinstance(sd, dict):
+                for m in sd.get("definitions") or []:
+                    _trim_body(m)
+                if isinstance(sd.get("references"), list) and len(sd["references"]) > 5:
+                    sd["references"] = sd["references"][:5]
+        _pop_until_fit(sym_details, 1)
 
-    # 3) Shrink search/issues/graph/batch-symbol result lists
+    # 2) Shrink search/issues/graph/batch-symbol result lists
     if isinstance(trimmed.get("results"), list):
         for r in trimmed["results"]:
-            if not isinstance(r, dict):
-                continue
-            if isinstance(r.get("excerpt"), str) and len(r["excerpt"]) > 160:
-                r["excerpt"] = r["excerpt"][:140] + "..."
-            if isinstance(r.get("matches"), list):
-                for m in r["matches"]:
-                    if isinstance(m, dict) and isinstance(m.get("body"), str) and len(m["body"]) > 240:
-                        m["body"] = m["body"][:200] + "\n...[budget-trimmed]"
-        while len(trimmed["results"]) > 1 and len(_dump_compact(trimmed)) > max_response_chars:
-            trimmed["results"].pop()
+            if isinstance(r, dict):
+                if isinstance(r.get("excerpt"), str) and len(r["excerpt"]) > 160:
+                    r["excerpt"] = r["excerpt"][:140] + "..."
+                for m in r.get("matches") or []:
+                    _trim_body(m)
+        _pop_until_fit(trimmed["results"], 1)
 
     if isinstance(trimmed.get("issues"), list):
         for r in trimmed["issues"]:
             if isinstance(r, dict):
                 r.pop("detail", None)
-        while len(trimmed["issues"]) > 1 and len(_dump_compact(trimmed)) > max_response_chars:
-            trimmed["issues"].pop()
+        _pop_until_fit(trimmed["issues"], 1)
 
     for list_key in ("symbols", "edges", "api_links", "references"):
-        lst = trimmed.get(list_key)
-        if isinstance(lst, list):
-            while len(lst) > 2 and len(_dump_compact(trimmed)) > max_response_chars:
-                lst.pop()
+        _pop_until_fit(trimmed.get(list_key), 2)
 
     if isinstance(trimmed.get("matches"), list):
         for m in trimmed["matches"]:
-            if isinstance(m, dict) and isinstance(m.get("body"), str) and len(m["body"]) > 240:
-                m["body"] = m["body"][:200] + "\n...[budget-trimmed]"
-        while len(trimmed["matches"]) > 1 and len(_dump_compact(trimmed)) > max_response_chars:
-            trimmed["matches"].pop()
+            _trim_body(m)
+        _pop_until_fit(trimmed["matches"], 1)
 
     out = _dump_compact(trimmed)
     if len(out) <= max_response_chars:

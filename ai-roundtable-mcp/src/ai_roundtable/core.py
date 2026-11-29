@@ -672,6 +672,38 @@ def drop_inbox_files(
     return written
 
 
+def _dispatch_delivery_hooks(
+    paths: RoomPaths,
+    record: dict[str, Any],
+    recipient: dict[str, Any],
+    dropped: list[str],
+) -> list[str]:
+    adapter_notes: list[str] = []
+    for hook in list(_DELIVERY_HOOKS):
+        try:
+            adapter_notes.extend(hook(paths, record, recipient, dropped) or [])
+        except Exception as exc:
+            adapter_notes.append(f"adapter_error:{exc}")
+    return adapter_notes
+
+
+def _apply_mention_scoping(
+    text: str,
+    sessions: dict[str, dict[str, Any]],
+    *,
+    exclude_sender: str | None = None,
+) -> tuple[list[str], bool]:
+    has_all, mentioned = extract_mentioned_targets(text, sessions)
+    if not mentioned or has_all:
+        return [], False
+    scoped = (
+        [m for m in mentioned if m.lower() != exclude_sender.lower()]
+        if exclude_sender
+        else list(mentioned)
+    )
+    return (scoped, True) if scoped else ([], False)
+
+
 def speak(
     paths: RoomPaths,
     *,
@@ -750,12 +782,7 @@ def speak(
     if grp:
         recipients_list = [m for m in grp.get("members", []) if str(m).lower() != s_name.lower()]
     elif r_name.upper() == "ALL":
-        has_all, mentioned = extract_mentioned_targets(text, sessions)
-        if mentioned and not has_all:
-            scoped = [m for m in mentioned if m.lower() != s_name.lower()]
-            if scoped:
-                recipients_list = scoped
-                mention_scoped = True
+        recipients_list, mention_scoped = _apply_mention_scoping(text, sessions, exclude_sender=s_name)
 
     norm_atts: list[dict[str, str]] = []
     for a in attachments or []:
@@ -798,12 +825,7 @@ def speak(
         set_cursor(paths, s_name, seq)
 
     dropped = drop_inbox_files(paths, record, recipient)
-    adapter_notes: list[str] = []
-    for hook in list(_DELIVERY_HOOKS):
-        try:
-            adapter_notes.extend(hook(paths, record, recipient, dropped) or [])
-        except Exception as exc:
-            adapter_notes.append(f"adapter_error:{exc}")
+    adapter_notes = _dispatch_delivery_hooks(paths, record, recipient, dropped)
 
     return {
         "record": record,
@@ -907,12 +929,7 @@ def relay(
         },
     )
     dropped = drop_inbox_files(paths, record, recipient)
-    adapter_notes: list[str] = []
-    for hook in list(_DELIVERY_HOOKS):
-        try:
-            adapter_notes.extend(hook(paths, record, recipient, dropped) or [])
-        except Exception as exc:
-            adapter_notes.append(f"adapter_error:{exc}")
+    adapter_notes = _dispatch_delivery_hooks(paths, record, recipient, dropped)
     return {
         "record": record,
         "dropped": dropped,
@@ -951,10 +968,7 @@ def deliver_user_message(
 
     mention_scoped = False
     if not grp and r_name.upper() == "ALL":
-        has_all, mentioned = extract_mentioned_targets(clean_text, load_directory(paths))
-        if mentioned and not has_all:
-            recipients_list = mentioned
-            mention_scoped = True
+        recipients_list, mention_scoped = _apply_mention_scoping(clean_text, load_directory(paths))
 
     record = append_message(
         paths,
@@ -974,12 +988,7 @@ def deliver_user_message(
         },
     )
     dropped = drop_inbox_files(paths, record, recipient)
-    adapter_notes: list[str] = []
-    for hook in list(_DELIVERY_HOOKS):
-        try:
-            adapter_notes.extend(hook(paths, record, recipient, dropped) or [])
-        except Exception as exc:
-            adapter_notes.append(f"adapter_error:{exc}")
+    adapter_notes = _dispatch_delivery_hooks(paths, record, recipient, dropped)
     return {
         "record": record,
         "dropped": dropped,

@@ -499,6 +499,20 @@ def _query_code_graph_in_conn(
     return out
 
 
+def _run_batch(
+    items: list[str],
+    max_items: int,
+    fn: Any,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    sliced = items[:max_items]
+    results = [fn(item) for item in sliced]
+    resp: dict[str, Any] = {"queries": sliced, **(extra or {}), "count": len(results), "results": results}
+    if len(items) > max_items:
+        resp["truncated_queries"] = len(items) - max_items
+    return resp
+
+
 def query_code_graph(
     root: Path | str | None,
     query: str = "",
@@ -521,38 +535,21 @@ def query_code_graph(
     root_p, cfg, conn = open_readonly_or_refresh(root, db_path, ttl_sec=ttl_sec)
     try:
         if batch:
-            per_lim = max(3, min(limit, 8))
-            per_refs = max(3, min(max_refs, 8))
-            results = [
-                _query_code_graph_in_conn(
-                    root_p,
-                    cfg,
-                    conn,
-                    item,
-                    kind=kind,
-                    limit=per_lim,
-                    include_body=include_body,
-                    include_refs=include_refs,
-                    max_body_lines=max_body_lines,
-                    max_refs=per_refs,
-                )
-                for item in batch[:12]
-            ]
-            resp: dict[str, Any] = {"queries": batch[:12], "kind": kind, "count": len(results), "results": results}
-            if len(batch) > 12:
-                resp["truncated_queries"] = len(batch) - 12
-            return resp
+            per_lim, per_refs = max(3, min(limit, 8)), max(3, min(max_refs, 8))
+            return _run_batch(
+                batch,
+                12,
+                lambda item: _query_code_graph_in_conn(
+                    root_p, cfg, conn, item, kind=kind, limit=per_lim,
+                    include_body=include_body, include_refs=include_refs,
+                    max_body_lines=max_body_lines, max_refs=per_refs,
+                ),
+                extra={"kind": kind},
+            )
         return _query_code_graph_in_conn(
-            root_p,
-            cfg,
-            conn,
-            q,
-            kind=kind,
-            limit=limit,
-            include_body=include_body,
-            include_refs=include_refs,
-            max_body_lines=max_body_lines,
-            max_refs=max_refs,
+            root_p, cfg, conn, q, kind=kind, limit=limit,
+            include_body=include_body, include_refs=include_refs,
+            max_body_lines=max_body_lines, max_refs=max_refs,
         )
     finally:
         conn.close()
@@ -1123,33 +1120,20 @@ def find_references(
     try:
         if batch:
             per_lim = 12 if limit is None else max(1, min(int(limit), 100))
-            results = [
-                _find_references_in_conn(
-                    root_p,
-                    cfg,
-                    conn,
-                    item,
-                    definition_file=definition_file,
-                    relative_path=relative_path,
-                    include_snippets=include_snippets,
-                    limit=per_lim,
-                )
-                for item in batch[:10]
-            ]
-            resp_b: dict[str, Any] = {"queries": batch[:10], "count": len(results), "results": results}
-            if len(batch) > 10:
-                resp_b["truncated_queries"] = len(batch) - 10
-            return resp_b
+            return _run_batch(
+                batch,
+                10,
+                lambda item: _find_references_in_conn(
+                    root_p, cfg, conn, item,
+                    definition_file=definition_file, relative_path=relative_path,
+                    include_snippets=include_snippets, limit=per_lim,
+                ),
+            )
         single_lim = 20 if limit is None else max(1, min(int(limit), 200))
         return _find_references_in_conn(
-            root_p,
-            cfg,
-            conn,
-            single,
-            definition_file=definition_file,
-            relative_path=relative_path,
-            include_snippets=include_snippets,
-            limit=single_lim,
+            root_p, cfg, conn, single,
+            definition_file=definition_file, relative_path=relative_path,
+            include_snippets=include_snippets, limit=single_lim,
         )
     finally:
         conn.close()
@@ -1301,31 +1285,18 @@ def search_code(
         ]
         if batch:
             per_lim = 20 if limit is None else max(3, min(int(limit), 100))
-            results = [
-                _search_code_in_conn(
-                    root_p,
-                    conn,
-                    candidate_paths,
-                    item,
-                    regex=regex,
-                    case_sensitive=case_sensitive,
-                    limit=per_lim,
-                )
-                for item in batch[:6]
-            ]
-            resp: dict[str, Any] = {"queries": batch[:6], "count": len(results), "results": results}
-            if len(batch) > 6:
-                resp["truncated_queries"] = len(batch) - 6
-            return resp
+            return _run_batch(
+                batch,
+                6,
+                lambda item: _search_code_in_conn(
+                    root_p, conn, candidate_paths, item,
+                    regex=regex, case_sensitive=case_sensitive, limit=per_lim,
+                ),
+            )
         single_lim = 25 if limit is None else max(1, int(limit))
         return _search_code_in_conn(
-            root_p,
-            conn,
-            candidate_paths,
-            single,
-            regex=regex,
-            case_sensitive=case_sensitive,
-            limit=single_lim,
+            root_p, conn, candidate_paths, single,
+            regex=regex, case_sensitive=case_sensitive, limit=single_lim,
         )
     finally:
         conn.close()

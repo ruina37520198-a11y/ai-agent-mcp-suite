@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import hashlib
@@ -1249,35 +1250,39 @@ def _parse_web(
     return symbols, edges, refs, title
 
 
+def _line_starts(text: str) -> list[int]:
+    starts = [0]
+    pos = text.find("\n")
+    while pos != -1:
+        starts.append(pos + 1)
+        pos = text.find("\n", pos + 1)
+    return starts
+
+
 def _parse_csharp(rel: str, text: str) -> tuple[list[tuple], list[tuple], list[tuple], str]:
     symbols: list[tuple] = []
     edges: list[tuple] = []
     lines = text.splitlines()
     masked = _strip_brace_comments_and_strings(lines)
-    ns = ""
+    lstarts = _line_starts(text)
     m_ns = CS_NS_RE.search(text)
-    if m_ns:
-        ns = m_ns.group(1)
+    ns = m_ns.group(1) if m_ns else ""
     for m in CS_USING_RE.finditer(text):
-        ln = text[: m.start()].count("\n") + 1
-        edges.append((m.group(1), "using", ln))
+        edges.append((m.group(1), "using", bisect_right(lstarts, m.start())))
 
     type_spans: list[tuple[str, int, int]] = []
     for m in CS_TYPE_RE.finditer(text):
-        ln = text[: m.start()].count("\n") + 1
+        ln = bisect_right(lstarts, m.start())
         end_ln = _find_brace_end_line(masked, ln)
         qn = f"{ns}.{m.group(1)}" if ns else m.group(1)
         symbols.append((m.group(1), qn, "cs_type", ln, end_ln, m.group(0).strip(), ""))
         type_spans.append((qn, ln, end_ln))
 
+    sorted_types = sorted(type_spans, key=lambda x: x[2] - x[1])
     for m in CS_METHOD_RE.finditer(text):
-        ln = text[: m.start()].count("\n") + 1
+        ln = bisect_right(lstarts, m.start())
         end_ln = _find_brace_end_line(masked, ln)
-        owner = ""
-        for t_qn, t_s, t_e in sorted(type_spans, key=lambda x: x[2] - x[1]):
-            if t_s < ln <= t_e:
-                owner = t_qn
-                break
+        owner = next((t_qn for t_qn, t_s, t_e in sorted_types if t_s < ln <= t_e), "")
         qn = f"{owner}.{m.group(1)}" if owner else (f"{ns}.{m.group(1)}" if ns else m.group(1))
         symbols.append((m.group(1), qn, "cs_method", ln, end_ln, f"{m.group(1)}({m.group(2).strip()})", ""))
 
@@ -1290,17 +1295,17 @@ def _parse_go(rel: str, text: str) -> tuple[list[tuple], list[tuple], list[tuple
     edges: list[tuple] = []
     lines = text.splitlines()
     masked = _strip_brace_comments_and_strings(lines)
+    lstarts = _line_starts(text)
     pkg_m = GO_PKG_RE.search(text)
     pkg = pkg_m.group(1) if pkg_m else Path(rel).name
     for m in GO_IMPORT_RE.finditer(text):
-        ln = text[: m.start()].count("\n") + 1
-        edges.append((m.group(1), "go_import", ln))
+        edges.append((m.group(1), "go_import", bisect_right(lstarts, m.start())))
     for m in GO_TYPE_RE.finditer(text):
-        ln = text[: m.start()].count("\n") + 1
+        ln = bisect_right(lstarts, m.start())
         end_ln = _find_brace_end_line(masked, ln)
         symbols.append((m.group(1), f"{pkg}.{m.group(1)}", "go_type", ln, end_ln, f"type {m.group(1)}", ""))
     for m in GO_FUNC_RE.finditer(text):
-        ln = text[: m.start()].count("\n") + 1
+        ln = bisect_right(lstarts, m.start())
         end_ln = _find_brace_end_line(masked, ln)
         recv, fn_name, params = m.group(1), m.group(2), m.group(3).strip()
         if recv:
@@ -1310,31 +1315,25 @@ def _parse_go(rel: str, text: str) -> tuple[list[tuple], list[tuple], list[tuple
 
     # Extract top-level Go const / var declarations (both exported & unexported, single-line & grouped blocks)
     decl_lines: dict[str, int] = {}
-    for m in GO_CONST_DECL_RE.finditer(text):
-        cname = m.group(1)
-        if cname != "_" and cname not in decl_lines:
-            ln = text[: m.start()].count("\n") + 1
-            decl_lines[cname] = ln
-            symbols.append((cname, f"{pkg}.{cname}", "go_const", ln, ln, f"const {cname}", ""))
-    for m in GO_VAR_DECL_RE.finditer(text):
-        vname = m.group(1)
-        if vname != "_" and vname not in decl_lines:
-            ln = text[: m.start()].count("\n") + 1
-            decl_lines[vname] = ln
-            end_ln = _find_brace_end_line(masked, ln) if "{" in masked[ln - 1] else ln
-            symbols.append((vname, f"{pkg}.{vname}", "go_var", ln, end_ln, f"var {vname}", ""))
+    for rx, kw, kind in ((GO_CONST_DECL_RE, "const", "go_const"), (GO_VAR_DECL_RE, "var", "go_var")):
+        for m in rx.finditer(text):
+            dname = m.group(1)
+            if dname != "_" and dname not in decl_lines:
+                ln = bisect_right(lstarts, m.start())
+                decl_lines[dname] = ln
+                end_ln = _find_brace_end_line(masked, ln) if (kind == "go_var" and "{" in masked[ln - 1]) else ln
+                symbols.append((dname, f"{pkg}.{dname}", kind, ln, end_ln, f"{kw} {dname}", ""))
 
     block_kind: str | None = None
     for idx, line in enumerate(masked, 1):
         if block_kind is None:
-            if line.startswith("const (") or line.startswith("const("):
+            if line.startswith(("const (", "const(")):
                 block_kind = "go_const"
-            elif line.startswith("var (") or line.startswith("var("):
+            elif line.startswith(("var (", "var(")):
                 block_kind = "go_var"
+        elif line.startswith(")"):
+            block_kind = None
         else:
-            if line.startswith(")"):
-                block_kind = None
-                continue
             mb = GO_BLOCK_ITEM_RE.match(line)
             if mb:
                 dname = mb.group(1)
@@ -1356,11 +1355,7 @@ def _parse_go(rel: str, text: str) -> tuple[list[tuple], list[tuple], list[tuple
                 dname = m.group(1)
                 if ln == decl_lines[dname] or (dname, ln) in ref_seen:
                     continue
-                caller = "<module>"
-                for fq, s_ln, e_ln in fn_spans:
-                    if s_ln <= ln <= e_ln:
-                        caller = fq
-                        break
+                caller = next((fq for fq, s_ln, e_ln in fn_spans if s_ln <= ln <= e_ln), "<module>")
                 refs.append((caller, dname, f"{pkg}.{dname}", "value_ref", ln))
                 ref_seen.add((dname, ln))
     return symbols, edges, refs, pkg
@@ -1371,20 +1366,18 @@ def _parse_rust(rel: str, text: str) -> tuple[list[tuple], list[tuple], list[tup
     edges: list[tuple] = []
     lines = text.splitlines()
     masked = _strip_brace_comments_and_strings(lines)
+    lstarts = _line_starts(text)
     for m in RS_USE_RE.finditer(text):
-        ln = text[: m.start()].count("\n") + 1
-        edges.append((m.group(1).strip(), "rust_use", ln))
+        edges.append((m.group(1).strip(), "rust_use", bisect_right(lstarts, m.start())))
     for m in RS_MOD_RE.finditer(text):
-        ln = text[: m.start()].count("\n") + 1
+        ln = bisect_right(lstarts, m.start())
         symbols.append((m.group(1), m.group(1), "rust_mod", ln, ln, f"mod {m.group(1)}", ""))
     for m in RS_TYPE_RE.finditer(text):
-        ln = text[: m.start()].count("\n") + 1
-        end_ln = _find_brace_end_line(masked, ln)
-        symbols.append((m.group(1), m.group(1), "rust_type", ln, end_ln, m.group(0).strip(), ""))
+        ln = bisect_right(lstarts, m.start())
+        symbols.append((m.group(1), m.group(1), "rust_type", ln, _find_brace_end_line(masked, ln), m.group(0).strip(), ""))
     for m in RS_FN_RE.finditer(text):
-        ln = text[: m.start()].count("\n") + 1
-        end_ln = _find_brace_end_line(masked, ln)
-        symbols.append((m.group(1), m.group(1), "rust_fn", ln, end_ln, f"fn {m.group(1)}({m.group(2).strip()})", ""))
+        ln = bisect_right(lstarts, m.start())
+        symbols.append((m.group(1), m.group(1), "rust_fn", ln, _find_brace_end_line(masked, ln), f"fn {m.group(1)}({m.group(2).strip()})", ""))
     refs = _extract_brace_lang_refs(masked, symbols, class_kinds=("rust_type",), method_kinds=("rust_fn",))
     return symbols, edges, refs, Path(rel).name
 
@@ -1615,67 +1608,36 @@ def build_or_update_index(
             except OSError:
                 return rel_i, full_i, mtime_i, size_i, had_prev, None
 
-        updated = 0
-        sym_batch: list[tuple] = []
-        edge_batch: list[tuple] = []
-        ref_batch: list[tuple] = []
-        file_batch: list[tuple] = []
-        doc_sec_batch: list[tuple] = []
-        fts_batch: list[tuple] = []
-        issue_batch: list[tuple] = []
+        batches: dict[str, list[tuple]] = {k: [] for k in ("sym", "edge", "ref", "file", "doc_sec", "fts", "issue")}
+        flush_specs = (
+            ("sym", ("INSERT INTO symbols(file_path, name, qualname, kind, lineno, end_lineno, signature, doc_summary) VALUES (?,?,?,?,?,?,?,?)",)),
+            ("edge", ("INSERT INTO edges(src_file, dst_target, kind, lineno) VALUES (?,?,?,?)",)),
+            ("ref", ("INSERT INTO symbol_refs(src_file, caller_qualname, target_name, target_qual, ref_kind, lineno) VALUES (?,?,?,?,?,?)",)),
+            ("doc_sec", ("INSERT INTO doc_sections(file_path, tier, heading, lineno, body, sha256) VALUES (?,?,?,?,?,?)",)),
+            ("fts", (
+                "INSERT INTO docs_fts(path, tier, heading, body) VALUES (?,?,?,?)",
+                "INSERT INTO docs_tok_fts(path, tier, heading, body) VALUES (?,?,?,?)",
+            )),
+            ("issue", ("INSERT OR REPLACE INTO issues(issue_id, title, status, category, next_step, body, source_file, lineno) VALUES (?,?,?,?,?,?,?,?)",)),
+            ("file", ("INSERT OR REPLACE INTO files(path, lang, size_bytes, mtime_ns, sha256, tier, title) VALUES (?,?,?,?,?,?,?)",)),
+        )
+        md_del = (("doc_sections", "file_path"), ("docs_fts", "path"), ("docs_tok_fts", "path"), ("issues", "source_file"))
+        code_del = (("symbols", "file_path"), ("edges", "src_file"), ("symbol_refs", "src_file"))
+        all_del = (("files", "path"), *code_del, *md_del)
 
         def _flush_batches() -> None:
-            if sym_batch:
-                conn.executemany(
-                    "INSERT INTO symbols(file_path, name, qualname, kind, lineno, end_lineno, signature, doc_summary) VALUES (?,?,?,?,?,?,?,?)",
-                    sym_batch,
-                )
-                sym_batch.clear()
-            if edge_batch:
-                conn.executemany(
-                    "INSERT INTO edges(src_file, dst_target, kind, lineno) VALUES (?,?,?,?)",
-                    edge_batch,
-                )
-                edge_batch.clear()
-            if ref_batch:
-                conn.executemany(
-                    "INSERT INTO symbol_refs(src_file, caller_qualname, target_name, target_qual, ref_kind, lineno) VALUES (?,?,?,?,?,?)",
-                    ref_batch,
-                )
-                ref_batch.clear()
-            if doc_sec_batch:
-                conn.executemany(
-                    "INSERT INTO doc_sections(file_path, tier, heading, lineno, body, sha256) VALUES (?,?,?,?,?,?)",
-                    doc_sec_batch,
-                )
-                doc_sec_batch.clear()
-            if fts_batch:
-                conn.executemany("INSERT INTO docs_fts(path, tier, heading, body) VALUES (?,?,?,?)", fts_batch)
-                conn.executemany("INSERT INTO docs_tok_fts(path, tier, heading, body) VALUES (?,?,?,?)", fts_batch)
-                fts_batch.clear()
-            if issue_batch:
-                conn.executemany(
-                    "INSERT OR REPLACE INTO issues(issue_id, title, status, category, next_step, body, source_file, lineno) VALUES (?,?,?,?,?,?,?,?)",
-                    issue_batch,
-                )
-                issue_batch.clear()
-            if file_batch:
-                conn.executemany(
-                    "INSERT OR REPLACE INTO files(path, lang, size_bytes, mtime_ns, sha256, tier, title) VALUES (?,?,?,?,?,?,?)",
-                    file_batch,
-                )
-                file_batch.clear()
+            for key, sqls in flush_specs:
+                rows = batches[key]
+                if rows:
+                    for sql in sqls:
+                        conn.executemany(sql, rows)
+                    rows.clear()
 
+        updated = 0
         with conn:
             for rel in removed:
-                conn.execute("DELETE FROM files WHERE path=?", (rel,))
-                conn.execute("DELETE FROM symbols WHERE file_path=?", (rel,))
-                conn.execute("DELETE FROM edges WHERE src_file=?", (rel,))
-                conn.execute("DELETE FROM symbol_refs WHERE src_file=?", (rel,))
-                conn.execute("DELETE FROM doc_sections WHERE file_path=?", (rel,))
-                conn.execute("DELETE FROM docs_fts WHERE path=?", (rel,))
-                conn.execute("DELETE FROM docs_tok_fts WHERE path=?", (rel,))
-                conn.execute("DELETE FROM issues WHERE source_file=?", (rel,))
+                for tbl, col in all_del:
+                    conn.execute(f"DELETE FROM {tbl} WHERE {col}=?", (rel,))
 
             chunk_size = 128
             use_pool = len(to_update) >= 16
@@ -1694,78 +1656,43 @@ def build_or_update_index(
                         lang = ext.lstrip(".")
 
                         if had_prev:
-                            if ext == ".md":
-                                conn.execute("DELETE FROM doc_sections WHERE file_path=?", (rel,))
-                                conn.execute("DELETE FROM docs_fts WHERE path=?", (rel,))
-                                conn.execute("DELETE FROM docs_tok_fts WHERE path=?", (rel,))
-                                conn.execute("DELETE FROM issues WHERE source_file=?", (rel,))
-                            else:
-                                conn.execute("DELETE FROM symbols WHERE file_path=?", (rel,))
-                                conn.execute("DELETE FROM edges WHERE src_file=?", (rel,))
-                                conn.execute("DELETE FROM symbol_refs WHERE src_file=?", (rel,))
+                            for tbl, col in (md_del if ext == ".md" else code_del):
+                                conn.execute(f"DELETE FROM {tbl} WHERE {col}=?", (rel,))
 
                         title = ""
-                        if ext == ".py":
-                            syms, eds, refs, title = _parse_python(
-                                root_p, rel, text, disk_set=disk_set, py_mod_cache=py_mod_cache, py_prefixes=py_prefixes
-                            )
-                            if syms:
-                                sym_batch.extend((rel, *s) for s in syms)
-                            if eds:
-                                edge_batch.extend((rel, *e) for e in eds)
-                            if refs:
-                                ref_batch.extend((rel, *r) for r in refs)
-                        elif ext in (".ps1", ".sh"):
-                            syms, title = _parse_shell_script(rel, ext, text)
-                            if syms:
-                                sym_batch.extend((rel, *s) for s in syms)
-                        elif ext in (".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".html", ".vue"):
-                            syms, eds, refs, title = _parse_web(rel, text, disk_set=disk_set)
-                            if syms:
-                                sym_batch.extend((rel, *s) for s in syms)
-                            if eds:
-                                edge_batch.extend((rel, *e) for e in eds)
-                            if refs:
-                                ref_batch.extend((rel, *r) for r in refs)
-                        elif ext == ".cs":
-                            syms, eds, refs, title = _parse_csharp(rel, text)
-                            if syms:
-                                sym_batch.extend((rel, *s) for s in syms)
-                            if eds:
-                                edge_batch.extend((rel, *e) for e in eds)
-                            if refs:
-                                ref_batch.extend((rel, *r) for r in refs)
-                        elif ext == ".go":
-                            syms, eds, refs, title = _parse_go(rel, text)
-                            if syms:
-                                sym_batch.extend((rel, *s) for s in syms)
-                            if eds:
-                                edge_batch.extend((rel, *e) for e in eds)
-                            if refs:
-                                ref_batch.extend((rel, *r) for r in refs)
-                        elif ext == ".rs":
-                            syms, eds, refs, title = _parse_rust(rel, text)
-                            if syms:
-                                sym_batch.extend((rel, *s) for s in syms)
-                            if eds:
-                                edge_batch.extend((rel, *e) for e in eds)
-                            if refs:
-                                ref_batch.extend((rel, *r) for r in refs)
-                        elif ext in (".json", ".toml", ".yaml", ".yml"):
-                            syms, eds, title = _parse_config_doc(rel, ext, text)
-                            if syms:
-                                sym_batch.extend((rel, *s) for s in syms)
-                            if eds:
-                                edge_batch.extend((rel, *e) for e in eds)
-                        elif ext == ".md":
+                        if ext == ".md":
                             secs, iss, title = _parse_markdown(rel, tier, text, sha, issue_id_re)
                             if secs:
-                                doc_sec_batch.extend((rel, t_name, heading, lineno, body, s_hash) for t_name, heading, lineno, body, s_hash in secs)
-                                fts_batch.extend((rel, t_name, heading, body) for t_name, heading, _ln, body, _sh in secs)
+                                batches["doc_sec"].extend((rel, t_name, heading, lineno, body, s_hash) for t_name, heading, lineno, body, s_hash in secs)
+                                batches["fts"].extend((rel, t_name, heading, body) for t_name, heading, _ln, body, _sh in secs)
                             if iss:
-                                issue_batch.extend(iss)
+                                batches["issue"].extend(iss)
+                        else:
+                            syms: list[tuple] = []
+                            eds: list[tuple] = []
+                            refs: list[tuple] = []
+                            if ext == ".py":
+                                syms, eds, refs, title = _parse_python(root_p, rel, text, disk_set=disk_set, py_mod_cache=py_mod_cache, py_prefixes=py_prefixes)
+                            elif ext in (".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".html", ".vue"):
+                                syms, eds, refs, title = _parse_web(rel, text, disk_set=disk_set)
+                            elif ext == ".cs":
+                                syms, eds, refs, title = _parse_csharp(rel, text)
+                            elif ext == ".go":
+                                syms, eds, refs, title = _parse_go(rel, text)
+                            elif ext == ".rs":
+                                syms, eds, refs, title = _parse_rust(rel, text)
+                            elif ext in (".ps1", ".sh"):
+                                syms, title = _parse_shell_script(rel, ext, text)
+                            elif ext in (".json", ".toml", ".yaml", ".yml"):
+                                syms, eds, title = _parse_config_doc(rel, ext, text)
+                            if syms:
+                                batches["sym"].extend((rel, *s) for s in syms)
+                            if eds:
+                                batches["edge"].extend((rel, *e) for e in eds)
+                            if refs:
+                                batches["ref"].extend((rel, *r) for r in refs)
 
-                        file_batch.append((rel, lang, size_bytes, mtime_ns, sha, tier, title))
+                        batches["file"].append((rel, lang, size_bytes, mtime_ns, sha, tier, title))
                         updated += 1
                     _flush_batches()
             finally:
@@ -1799,30 +1726,6 @@ def build_or_update_index(
         }
     finally:
         conn.close()
-
-
-def _insert_symbols_edges(
-    conn: sqlite3.Connection,
-    rel: str,
-    syms: list[tuple],
-    eds: list[tuple],
-    refs: list[tuple] | None = None,
-) -> None:
-    if syms:
-        conn.executemany(
-            "INSERT INTO symbols(file_path, name, qualname, kind, lineno, end_lineno, signature, doc_summary) VALUES (?,?,?,?,?,?,?,?)",
-            [(rel, *s) for s in syms],
-        )
-    if eds:
-        conn.executemany(
-            "INSERT INTO edges(src_file, dst_target, kind, lineno) VALUES (?,?,?,?)",
-            [(rel, *e) for e in eds],
-        )
-    if refs:
-        conn.executemany(
-            "INSERT INTO symbol_refs(src_file, caller_qualname, target_name, target_qual, ref_kind, lineno) VALUES (?,?,?,?,?,?)",
-            [(rel, *r) for r in refs],
-        )
 
 
 _LAST_REFRESH_CACHE: dict[tuple[str, str], tuple[float, str]] = {}
