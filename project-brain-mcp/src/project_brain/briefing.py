@@ -999,13 +999,16 @@ def _find_references_in_conn(
         {"file_path": d["file_path"], "qualname": d["qualname"], "kind": d["kind"], "lineno": int(d["lineno"])}
         for d in def_rows[:5]
     ]
-    return {
+    out: dict[str, Any] = {
         "query": name_path,
         "definitions": defs_compact,
         "total_matches": len(scored),
         "count": len(refs_out),
         "references": refs_out,
     }
+    if len(scored) > len(refs_out):
+        out["truncated"] = True
+    return out
 
 
 def find_references(
@@ -1016,7 +1019,7 @@ def find_references(
     definition_file: str = "",
     relative_path: str = "",
     include_snippets: bool = True,
-    limit: int = 20,
+    limit: int | None = None,
     ttl_sec: float = 0.0,
     db_path: Path | str | None = None,
 ) -> dict[str, Any]:
@@ -1029,7 +1032,7 @@ def find_references(
     root_p, cfg, conn = open_readonly_or_refresh(root, db_path, ttl_sec=ttl_sec, check_paths=chk)
     try:
         if batch:
-            per_lim = max(3, min(limit, 12))
+            per_lim = 12 if limit is None else max(1, min(int(limit), 100))
             results = [
                 _find_references_in_conn(
                     root_p,
@@ -1044,6 +1047,7 @@ def find_references(
                 for item in batch[:10]
             ]
             return {"queries": batch[:10], "count": len(results), "results": results}
+        single_lim = 20 if limit is None else max(1, min(int(limit), 200))
         return _find_references_in_conn(
             root_p,
             cfg,
@@ -1052,7 +1056,7 @@ def find_references(
             definition_file=definition_file,
             relative_path=relative_path,
             include_snippets=include_snippets,
-            limit=limit,
+            limit=single_lim,
         )
     finally:
         conn.close()

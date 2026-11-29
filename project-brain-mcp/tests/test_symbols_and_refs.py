@@ -471,6 +471,78 @@ class SymbolsAndRefsTests(unittest.TestCase):
         dep = query_code_graph(self.root, "web/types.ts", kind="dependents")
         self.assertTrue(any(e["src_file"] == "web/client.ts" for e in dep["edges"]))
 
+    def test_v060_go_receiver_ts_multiline_arrow_enum_and_batch_limit(self):
+        from project_brain.briefing import query_code_graph
+
+        # 1) Go receiver method `Store.GetEvaluationRules` + file-local lowercase const ref
+        self._put(
+            "pkg/cache/store.go",
+            'package cache\n\nimport "fmt"\n\n'
+            'const evaluationRulesCacheKeyFmt = "s:er:%s:%s"\n\n'
+            "type Store struct{}\n\n"
+            "func (s *Store) GetEvaluationRules(ns, flag string) string {\n"
+            "\treturn fmt.Sprintf(evaluationRulesCacheKeyFmt, ns, flag)\n"
+            "}\n",
+        )
+        # 2) TS/TSX multiline arrow functions, destructured props, comment `// class which ...`, multiline JSX, uppercase enum member
+        self._put(
+            "web/ui.tsx",
+            "// class which must never be parsed as a real JS class\n"
+            "export enum UIComponent { FilterContainer = 'filter' }\n"
+            "export const startRecording = (\n"
+            "  room: string,\n"
+            "  client: string,\n"
+            "): boolean => {\n"
+            "  const x = UIComponent.FilterContainer;\n"
+            "  return Boolean(room && client && x);\n"
+            "};\n"
+            "const RoomView = ({\n"
+            "  id,\n"
+            "}: { id: string }) => {\n"
+            "  return <div>{id}</div>;\n"
+            "};\n"
+            "export const Shell = () => (\n"
+            "  <RoomView\n"
+            "    id='1'\n"
+            "  />\n"
+            ");\n",
+        )
+
+        # Go receiver method lookup by Type.Method + local const ref
+        s_go = find_symbol(self.root, "Store.GetEvaluationRules", include_body=True)
+        self.assertEqual(s_go["count"], 1)
+        self.assertEqual(s_go["matches"][0]["kind"], "go_method")
+        self.assertIn("evaluationRulesCacheKeyFmt", s_go["matches"][0]["body"])
+
+        r_const = find_references(self.root, "evaluationRulesCacheKeyFmt")
+        self.assertTrue(any(r["file_path"] == "pkg/cache/store.go" and r["caller"] == "cache.Store.GetEvaluationRules" for r in r_const["references"]))
+
+        # Multiline TS/TSX arrow functions get full body spans, not 1-line constants
+        s_ts = find_symbol(self.root, name_paths=["startRecording", "RoomView"], include_body=True)
+        m_start = s_ts["results"][0]["matches"][0]
+        m_view = s_ts["results"][1]["matches"][0]
+        self.assertEqual(m_start["kind"], "js_function")
+        self.assertGreater(m_start["end_lineno"], m_start["lineno"])
+        self.assertIn("UIComponent.FilterContainer", m_start["body"])
+        self.assertEqual(m_view["kind"], "js_function")
+        self.assertGreater(m_view["end_lineno"], m_view["lineno"])
+
+        # Comment `// class which ...` must NOT create bogus class `which`
+        cg_bad = query_code_graph(self.root, "which")
+        self.assertFalse(any(s["name"] == "which" and s["kind"] == "js_class" for s in cg_bad["symbols"]))
+
+        # Uppercase enum member ref + multiline JSX ref
+        r_enum = find_references(self.root, "FilterContainer")
+        self.assertTrue(any(r["target_qual"] == "UIComponent.FilterContainer" for r in r_enum["references"]))
+        r_jsx = find_references(self.root, "RoomView")
+        self.assertTrue(any(r["ref_kind"] == "jsx_ref" for r in r_jsx["references"]))
+
+        # Explicit batch limit > 12 must be honored (not silently clamped to 12)
+        many_calls = "\n".join(f"call_{i} = Engine.reset()" for i in range(18))
+        self._put("src/many_calls.py", f"from src.engine import Engine\n{many_calls}\n")
+        rb = find_references(self.root, name_paths=["Engine.reset", "RoomView"], limit=30, include_snippets=False)
+        self.assertGreater(rb["results"][0]["count"], 12)
+
 
 if __name__ == "__main__":
     unittest.main()

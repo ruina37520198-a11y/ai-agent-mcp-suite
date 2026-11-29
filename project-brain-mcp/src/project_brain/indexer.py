@@ -55,7 +55,10 @@ CS_METHOD_RE = re.compile(r"^[ \t]*(?:public|protected|internal)[ \t]+(?:static[
 
 GO_PKG_RE = re.compile(r"^[ \t]*package\s+([A-Za-z_][A-Za-z0-9_]*)", re.MULTILINE)
 GO_TYPE_RE = re.compile(r"^[ \t]*type\s+([A-Za-z_][A-Za-z0-9_]*)[ \t]+(?:struct|interface)", re.MULTILINE)
-GO_FUNC_RE = re.compile(r"^[ \t]*func[ \t]+(?:\([^)]+\)[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)", re.MULTILINE)
+GO_FUNC_RE = re.compile(
+    r"^[ \t]*func[ \t]+(?:\([^)]*?\*?([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?[ \t]*\)[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)",
+    re.MULTILINE,
+)
 GO_IMPORT_RE = re.compile(r"""^[ \t]*(?:import[ \t]+)?(?:[A-Za-z_.][A-Za-z0-9_]*[ \t]+)?"([^"]+)"[ \t]*\r?$""", re.MULTILINE)
 
 RS_MOD_RE = re.compile(r"^[ \t]*(?:pub[ \t]+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)", re.MULTILINE)
@@ -400,13 +403,13 @@ def _resolve_web_import_in_set(disk_set: set[str], rel: str, spec: str) -> str:
 _BRACE_NEW_RE = re.compile(r"\bnew\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(|<|\[|\{)")
 _BRACE_ATTR_CALL_RE = re.compile(r"([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\(")
 _BRACE_BARE_CALL_RE = re.compile(r"(?:^|[^.\w$])([A-Za-z_$][A-Za-z0-9_$]*)\s*\(")
-_BRACE_QUAL_TYPE_RE = re.compile(r"\b([a-z_][A-Za-z0-9_]*)\s*\.\s*([A-Z][A-Za-z0-9_]{2,})\b(?!\s*\()")
+_BRACE_QUAL_TYPE_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*([A-Z][A-Za-z0-9_]{2,})\b(?!\s*\()")
 _GO_STRUCT_LIT_RE = re.compile(r"(?:^|[^.\w$])([A-Z][A-Za-z0-9_]{2,})\s*\{")
 _GO_FIELD_TYPE_RE = re.compile(r"^\s*[A-Za-z_][A-Za-z0-9_]*\s+\*?(?:\[\])?(?:([a-z_][A-Za-z0-9_]*)\.)?([A-Z][A-Za-z0-9_]{2,})\b")
 _GO_INDEX_RE = re.compile(r"(?:^|[^.\w])([A-Za-z_][A-Za-z0-9_]{2,})\s*\[")
 _TS_TYPE_ANNOT_RE = re.compile(r"(?::\s*(?:readonly\s+)?|<|\||&|\bas\s+)\s*(?:[A-Za-z_$][A-Za-z0-9_$]*\.)?([A-Z][A-Za-z0-9_]{2,})\b")
 _TS_EXTENDS_IMPL_RE = re.compile(r"\b(?:extends|implements)\s+([A-Z][A-Za-z0-9_]{1,}(?:\s*,\s*[A-Z][A-Za-z0-9_]{1,})*)")
-_JSX_TAG_RE = re.compile(r"(?:^|[^\w$])<([A-Z][A-Za-z0-9_]{1,})(?=[\s/>])")
+_JSX_TAG_RE = re.compile(r"(?:^|[^\w$])<([A-Z][A-Za-z0-9_]{1,})(?=[\s/>]|$)")
 _JS_UPPER_IDENT_RE = re.compile(r"(?:^|[^.\w$])([A-Z][A-Za-z0-9_]{3,})\b")
 _TYPE_REF_SKIP = frozenset({
     "String", "Number", "Boolean", "Object", "Array", "Promise", "Error", "Record",
@@ -504,20 +507,27 @@ def _strip_brace_comments_and_strings(lines: list[str]) -> list[str]:
     return _BRACE_MASK_RE.sub(_mask_match, "\n".join(lines)).split("\n")
 
 
-def _find_brace_end_line(masked_lines: list[str], start_lineno: int) -> int:
-    """Find the closing '}' line (1-based) for a block declaration starting at start_lineno."""
+def _find_brace_end_line(
+    masked_lines: list[str],
+    start_lineno: int,
+    start_col: int = 0,
+    open_ch: str = "{",
+    close_ch: str = "}",
+) -> int:
+    """Find the closing delimiter line (1-based) for a block declaration starting at (start_lineno, start_col)."""
     idx = max(0, start_lineno - 1)
     n = len(masked_lines)
     depth = 0
     started = False
-    header_limit = min(n, idx + 8)
+    header_limit = min(n, idx + 15)
     for cur in range(idx, n):
         line = masked_lines[cur]
-        for ch in line:
-            if ch == "{":
+        seg = line[start_col:] if cur == idx and start_col > 0 else line
+        for ch in seg:
+            if ch == open_ch:
                 depth += 1
                 started = True
-            elif ch == "}":
+            elif ch == close_ch:
                 if started:
                     depth -= 1
                     if depth <= 0:
@@ -527,6 +537,101 @@ def _find_brace_end_line(masked_lines: list[str], start_lineno: int) -> int:
         if not started and cur + 1 >= header_limit:
             return start_lineno
     return start_lineno
+
+
+def _find_js_fn_end_line(masked_lines: list[str], start_lineno: int, paren_col: int) -> int:
+    """Find the true end line of a JS/TS function or arrow function, skipping destructured `{...}` inside `(...)`."""
+    idx = max(0, start_lineno - 1)
+    n = len(masked_lines)
+    p_depth = 0
+    p_started = False
+    after_paren_ln = idx
+    after_paren_col = paren_col
+    scan_limit = min(n, idx + 18)
+    for cur in range(idx, scan_limit):
+        line = masked_lines[cur]
+        c0 = paren_col if cur == idx else 0
+        for j in range(c0, len(line)):
+            ch = line[j]
+            if ch == "(":
+                p_depth += 1
+                p_started = True
+            elif ch == ")":
+                if p_started:
+                    p_depth -= 1
+                    if p_depth <= 0:
+                        after_paren_ln = cur
+                        after_paren_col = j + 1
+                        break
+        if p_started and p_depth <= 0:
+            break
+    if not p_started or p_depth > 0:
+        return _find_brace_end_line(masked_lines, start_lineno, paren_col)
+    for cur in range(after_paren_ln, min(n, after_paren_ln + 8)):
+        line = masked_lines[cur]
+        c0 = after_paren_col if cur == after_paren_ln else 0
+        tail = line[c0:]
+        arrow_pos = tail.find("=>")
+        if arrow_pos != -1:
+            after_arrow = tail[arrow_pos + 2 :]
+            b_pos = after_arrow.find("{")
+            p_pos = after_arrow.find("(")
+            if b_pos != -1 and (p_pos == -1 or b_pos < p_pos):
+                return _find_brace_end_line(masked_lines, cur + 1, c0 + arrow_pos + 2 + b_pos)
+            if p_pos != -1:
+                return _find_brace_end_line(masked_lines, cur + 1, c0 + arrow_pos + 2 + p_pos, "(", ")")
+            if cur + 1 < n:
+                nxt = masked_lines[cur + 1].lstrip()
+                if nxt.startswith("("):
+                    return _find_brace_end_line(masked_lines, cur + 2, 0, "(", ")")
+                return _find_brace_end_line(masked_lines, cur + 2, 0)
+            return cur + 1
+        b_pos = tail.find("{")
+        if b_pos != -1:
+            return _find_brace_end_line(masked_lines, cur + 1, c0 + b_pos)
+    return start_lineno
+
+
+_JS_CONST_DECL_START_RE = re.compile(
+    r"^([ \t]{0,4})(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=]+)?=\s*(.*)$"
+)
+_JS_ARROW_BODY_HINT_RE = re.compile(
+    r"^(?:async\s+)?(?:function\b|(?:\w+\.)?(?:memo|forwardRef|observer)\s*\(|\(|[A-Za-z_$][A-Za-z0-9_$]*\s*=>)"
+)
+
+
+def _match_js_const_fn(masked_lines: list[str], start_lineno: int) -> tuple[str, int] | None:
+    """Detect single-line or multiline `const Foo[: Type] = [async] (...) => { ... }` or `function(...) { ... }`."""
+    mline = masked_lines[start_lineno - 1]
+    m = _JS_CONST_DECL_START_RE.match(mline)
+    if not m:
+        return None
+    name, rhs = m.group(2), m.group(3).lstrip()
+    if name in _REF_SKIP_NAMES or not _JS_ARROW_BODY_HINT_RE.match(rhs):
+        return None
+    eq_col = mline.find("=")
+    rhs_col = eq_col + 1 if eq_col != -1 else 0
+    n = len(masked_lines)
+    has_fn_tok = False
+    for cur in range(start_lineno - 1, min(n, start_lineno + 16)):
+        seg = masked_lines[cur][rhs_col:] if cur == start_lineno - 1 else masked_lines[cur]
+        if "=>" in seg or "function" in seg:
+            has_fn_tok = True
+            break
+        if ";" in seg:
+            break
+    if not has_fn_tok:
+        return None
+    # For `memo((...) => ...)` / `forwardRef((...) => ...)`, pass the inner `(` if present
+    paren_rel = mline.find("(", rhs_col)
+    if paren_rel != -1:
+        end_ln = _find_js_fn_end_line(masked_lines, start_lineno, paren_rel)
+        if end_ln == start_lineno:
+            end_ln = _find_brace_end_line(masked_lines, start_lineno, paren_rel, "(", ")")
+    else:
+        arrow_col = mline.find("=>", rhs_col)
+        end_ln = _find_brace_end_line(masked_lines, start_lineno, arrow_col + 2 if arrow_col != -1 else rhs_col)
+    return name, end_ln
 
 
 def _extract_brace_lang_refs(
@@ -1028,52 +1133,62 @@ def _parse_web(
     for idx, line in enumerate(lines, 1):
         if not line or line.isspace():
             continue
-        if "function" in line:
-            m = JS_FUNC_RE.search(line)
+        mline = masked[idx - 1]
+        if "function" in mline:
+            m = JS_FUNC_RE.search(mline)
             if m:
-                end_ln = _find_brace_end_line(masked, idx)
+                p_col = mline.find("(", m.start(1))
+                end_ln = _find_js_fn_end_line(masked, idx, p_col) if p_col != -1 else _find_brace_end_line(masked, idx)
                 symbols.append((m.group(1), m.group(1), "js_function", idx, end_ln, f"function {m.group(1)}({m.group(2).strip()})", ""))
-        if "=" in line:
+        if "=" in mline:
             matched_fn = False
-            if "=>" in line or "function" in line:
-                m2 = JS_CONST_FN_RE.search(line)
+            if "const " in mline or "let " in mline or "var " in mline:
+                m_cfn = _match_js_const_fn(masked, idx)
+                if m_cfn:
+                    matched_fn = True
+                    fn_name, end_ln = m_cfn
+                    symbols.append((fn_name, fn_name, "js_function", idx, end_ln, f"const {fn_name} = (...) =>", ""))
+            if not matched_fn and ("=>" in mline or "function" in mline):
+                m2 = JS_CONST_FN_RE.search(mline)
                 if m2:
                     matched_fn = True
                     params = (m2.group(2) if m2.group(2) is not None else (m2.group(3) or "")).strip()
-                    end_ln = _find_brace_end_line(masked, idx)
+                    p_col = mline.find("(", m2.end(1))
+                    end_ln = _find_js_fn_end_line(masked, idx, p_col) if p_col != -1 else _find_brace_end_line(masked, idx)
                     symbols.append((m2.group(1), m2.group(1), "js_function", idx, end_ln, f"const {m2.group(1)} = ({params}) =>", ""))
-                elif "." in line:
-                    mp = JS_PROP_FN_RE.match(line)
+                elif "." in mline:
+                    mp = JS_PROP_FN_RE.match(mline)
                     if mp and mp.group(2) not in _REF_SKIP_NAMES:
                         matched_fn = True
                         owner_raw, fn_name = mp.group(1), mp.group(2)
                         params = (mp.group(3) if mp.group(3) is not None else (mp.group(4) or "")).strip()
                         qn = fn_name if owner_raw in ("exports", "module.exports") else f"{owner_raw}.{fn_name}"
-                        end_ln = _find_brace_end_line(masked, idx)
+                        p_col = mline.find("(", mp.end(2))
+                        end_ln = _find_js_fn_end_line(masked, idx, p_col) if p_col != -1 else _find_brace_end_line(masked, idx)
                         symbols.append((fn_name, qn, "js_function", idx, end_ln, f"{qn}({params})", ""))
-            if not matched_fn and "const " in line:
-                mcv = JS_CONST_VAL_RE.match(line) or (JS_EXPORT_CONST_VAL_RE.match(line) if "export " in line else None)
+            if not matched_fn and "const " in mline:
+                mcv = JS_CONST_VAL_RE.match(mline) or (JS_EXPORT_CONST_VAL_RE.match(mline) if "export " in mline else None)
                 if mcv:
                     symbols.append((mcv.group(1), mcv.group(1), "constant", idx, idx, f"const {mcv.group(1)}", ""))
-            if "type " in line:
-                mt = TS_TYPE_RE.match(line)
+            if "type " in mline:
+                mt = TS_TYPE_RE.match(mline)
                 if mt:
-                    end_ln = _find_brace_end_line(masked, idx) if "{" in masked[idx - 1] else idx
+                    end_ln = _find_brace_end_line(masked, idx) if "{" in mline else idx
                     symbols.append((mt.group(1), mt.group(1), "ts_type", idx, end_ln, f"type {mt.group(1)}", ""))
-        if "class " in line:
-            mc = JS_CLASS_RE.search(line)
-            if mc:
+        if "class " in mline:
+            mc = JS_CLASS_RE.search(mline)
+            if mc and mc.group(1) not in _REF_SKIP_NAMES:
                 end_ln = _find_brace_end_line(masked, idx)
                 symbols.append((mc.group(1), mc.group(1), "js_class", idx, end_ln, f"class {mc.group(1)}", ""))
                 class_spans.append((mc.group(1), idx, end_ln))
-        if "interface " in line:
-            mi_if = TS_INTERFACE_RE.match(line)
+        if "interface " in mline:
+            mi_if = TS_INTERFACE_RE.match(mline)
             if mi_if:
                 end_ln = _find_brace_end_line(masked, idx)
                 symbols.append((mi_if.group(1), mi_if.group(1), "ts_interface", idx, end_ln, f"interface {mi_if.group(1)}", ""))
                 interface_spans.append((mi_if.group(1), idx, end_ln))
-        if "enum " in line:
-            me = JS_ENUM_RE.search(line)
+        if "enum " in mline:
+            me = JS_ENUM_RE.search(mline)
             if me:
                 end_ln = _find_brace_end_line(masked, idx)
                 symbols.append((me.group(1), me.group(1), "js_enum", idx, end_ln, f"enum {me.group(1)}", ""))
@@ -1173,21 +1288,25 @@ def _parse_go(rel: str, text: str) -> tuple[list[tuple], list[tuple], list[tuple
     for m in GO_FUNC_RE.finditer(text):
         ln = text[: m.start()].count("\n") + 1
         end_ln = _find_brace_end_line(masked, ln)
-        symbols.append((m.group(1), f"{pkg}.{m.group(1)}", "go_func", ln, end_ln, f"func {m.group(1)}({m.group(2).strip()})", ""))
+        recv, fn_name, params = m.group(1), m.group(2), m.group(3).strip()
+        if recv:
+            symbols.append((fn_name, f"{pkg}.{recv}.{fn_name}", "go_method", ln, end_ln, f"func ({recv}) {fn_name}({params})", ""))
+        else:
+            symbols.append((fn_name, f"{pkg}.{fn_name}", "go_func", ln, end_ln, f"func {fn_name}({params})", ""))
 
     # Extract top-level Go const / var declarations (both exported & unexported, single-line & grouped blocks)
-    seen_decls: set[str] = set()
+    decl_lines: dict[str, int] = {}
     for m in GO_CONST_DECL_RE.finditer(text):
         cname = m.group(1)
-        if cname != "_" and cname not in seen_decls:
-            seen_decls.add(cname)
+        if cname != "_" and cname not in decl_lines:
             ln = text[: m.start()].count("\n") + 1
+            decl_lines[cname] = ln
             symbols.append((cname, f"{pkg}.{cname}", "go_const", ln, ln, f"const {cname}", ""))
     for m in GO_VAR_DECL_RE.finditer(text):
         vname = m.group(1)
-        if vname != "_" and vname not in seen_decls:
-            seen_decls.add(vname)
+        if vname != "_" and vname not in decl_lines:
             ln = text[: m.start()].count("\n") + 1
+            decl_lines[vname] = ln
             end_ln = _find_brace_end_line(masked, ln) if "{" in masked[ln - 1] else ln
             symbols.append((vname, f"{pkg}.{vname}", "go_var", ln, end_ln, f"var {vname}", ""))
 
@@ -1205,12 +1324,31 @@ def _parse_go(rel: str, text: str) -> tuple[list[tuple], list[tuple], list[tuple
             mb = GO_BLOCK_ITEM_RE.match(line)
             if mb:
                 dname = mb.group(1)
-                if dname != "_" and dname not in seen_decls:
-                    seen_decls.add(dname)
+                if dname != "_" and dname not in decl_lines:
+                    decl_lines[dname] = idx
                     kw = "const" if block_kind == "go_const" else "var"
                     symbols.append((dname, f"{pkg}.{dname}", block_kind, idx, idx, f"{kw} {dname}", ""))
 
-    refs = _extract_brace_lang_refs(masked, symbols, class_kinds=("go_type",), method_kinds=("go_func",), extract_type_refs=True)
+    refs = _extract_brace_lang_refs(masked, symbols, class_kinds=("go_type",), method_kinds=("go_func", "go_method"), extract_type_refs=True)
+    # Also capture references to package-level const/var declarations in this file (e.g. fmt.Sprintf(cacheKeyFmt, ...))
+    if decl_lines:
+        decl_re = re.compile(r"\b(" + "|".join(re.escape(n) for n in decl_lines) + r")\b")
+        ref_seen = {(r[1], r[4]) for r in refs}
+        fn_spans = [(s[1], s[3], s[4]) for s in symbols if s[2] in ("go_func", "go_method")]
+        for ln, mline in enumerate(masked, 1):
+            if not mline or mline.isspace():
+                continue
+            for m in decl_re.finditer(mline):
+                dname = m.group(1)
+                if ln == decl_lines[dname] or (dname, ln) in ref_seen:
+                    continue
+                caller = "<module>"
+                for fq, s_ln, e_ln in fn_spans:
+                    if s_ln <= ln <= e_ln:
+                        caller = fq
+                        break
+                refs.append((caller, dname, f"{pkg}.{dname}", "value_ref", ln))
+                ref_seen.add((dname, ln))
     return symbols, edges, refs, pkg
 
 

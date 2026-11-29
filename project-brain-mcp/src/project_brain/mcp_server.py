@@ -457,6 +457,7 @@ def _dispatch_tool(root: Path, db_path: Path | None, name: str, args: dict[str, 
             ttl_sec=ttl_sec,
         )
     if name == "brain_find_references":
+        raw_lim = args.get("limit")
         return find_references(
             target_root,
             str(args.get("name_path", "")),
@@ -464,7 +465,7 @@ def _dispatch_tool(root: Path, db_path: Path | None, name: str, args: dict[str, 
             definition_file=str(args.get("definition_file", "")),
             relative_path=str(args.get("relative_path", "")),
             include_snippets=bool(args.get("include_snippets", True)),
-            limit=int(args.get("limit", 20)),
+            limit=(int(raw_lim) if raw_lim is not None else None),
             db_path=target_db,
             ttl_sec=ttl_sec,
         )
@@ -535,7 +536,16 @@ def handle_message(root: Path, msg: dict[str, Any], *, db_path: Path | None = No
         targs = params.get("arguments") or {}
         try:
             payload = _dispatch_tool(root, db_path, tname, targs)
-            default_budget = 14000 if (tname == "brain_edit_brief" and targs.get("symbols")) else 10000
+            is_batch_call = (
+                tname in ("brain_code_graph", "brain_find_references", "brain_find_symbol")
+                and len(targs.get("queries") or targs.get("name_paths") or []) >= 2
+            )
+            if tname == "brain_edit_brief" and targs.get("symbols"):
+                default_budget = 14000
+            elif is_batch_call:
+                default_budget = 16000
+            else:
+                default_budget = 10000
             max_resp = int(targs.get("max_response_chars", default_budget))
             return {
                 "jsonrpc": "2.0",
