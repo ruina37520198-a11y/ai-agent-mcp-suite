@@ -1170,7 +1170,7 @@ def _search_code_in_conn(
     case_sensitive: bool = False,
     limit: int = 25,
 ) -> dict[str, Any]:
-    cap = max(1, min(int(limit), 80))
+    cap = max(1, min(int(limit), 100))
     if regex:
         flags = 0 if case_sensitive else re.IGNORECASE
         try:

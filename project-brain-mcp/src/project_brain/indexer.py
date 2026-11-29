@@ -347,7 +347,7 @@ def _init_schema(conn: sqlite3.Connection) -> None:
 
 _WEB_RESOLVE_EXTS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
 PS1_FUNC_RE = re.compile(r"^[ \t]*function[ \t]+([A-Za-z_][A-Za-z0-9_-]*)\b", re.IGNORECASE)
-SH_FUNC_RE = re.compile(r"^[ \t]*(?:function[ \t]+([A-Za-z_][A-Za-z0-9_-]*)(?:[ \t]*\(\))?|([A-Za-z_][A-Za-z0-9_-]*)[ \t]*\(\)[ \t]*\{)")
+SH_FUNC_RE = re.compile(r"^[ \t]*(?:function[ \t]+([A-Za-z_][A-Za-z0-9_-]*)(?:[ \t]*\(\))?|([A-Za-z_][A-Za-z0-9_-]*)[ \t]*\(\)[ \t]*(?:\{|$))")
 
 
 def _discover_py_prefixes(disk_set: set[str]) -> tuple[str, ...]:
@@ -366,11 +366,19 @@ def _discover_py_prefixes(disk_set: set[str]) -> tuple[str, ...]:
     return tuple(prefixes)
 
 
-def _own_py_prefix(rel: str) -> str:
+def _own_py_prefix(rel: str, prefixes: tuple[str, ...] = ("", "src/", "lib/")) -> str:
     for marker in ("/src/", "/lib/"):
         pos = rel.find(marker)
         if pos > 0:
             return rel[: pos + len(marker)]
+    for tmarker in ("/tests/", "/test/"):
+        pos = rel.find(tmarker)
+        if pos > 0:
+            pkg_root = rel[:pos]
+            for sub in ("/src/", "/lib/"):
+                cand = f"{pkg_root}{sub}"
+                if cand in prefixes:
+                    return cand
     if rel.startswith("src/"):
         return "src/"
     if rel.startswith("lib/"):
@@ -393,7 +401,7 @@ def _resolve_py_module_in_set(
         return cache[ckey]
     base = mod.replace(".", "/")
     resolved: str | None = None
-    order = (own_prefix, *prefixes) if own_prefix and own_prefix in prefixes else prefixes
+    order = (own_prefix, *(p for p in prefixes if p != own_prefix)) if own_prefix else prefixes
     for prefix in order:
         cand_py = f"{prefix}{base}.py"
         if cand_py in disk_set:
@@ -822,124 +830,6 @@ def _extract_brace_lang_refs(
     return refs
 
 
-def _extract_python_refs(tree: ast.AST, aliases: dict[str, str]) -> list[tuple]:
-    """Extract caller-qualified calls, decorators, inheritance, and imports from Python AST."""
-    refs: list[tuple] = []
-    seen: set[tuple] = set()
-
-    def _add(caller: str, t_name: str, t_qual: str, r_kind: str, ln: int) -> None:
-        if not t_name or len(t_name) < 2 or t_name in _REF_SKIP_NAMES:
-            return
-        key = (caller, t_name, t_qual, r_kind, ln)
-        if key not in seen:
-            seen.add(key)
-            refs.append(key)
-
-    def _expr_tail(node: ast.AST) -> tuple[str, str] | None:
-        if isinstance(node, ast.Name):
-            n = node.id
-            return n, aliases.get(n, n)
-        if isinstance(node, ast.Attribute):
-            base = _expr_tail(node.value)
-            if base:
-                return node.attr, f"{base[1]}.{node.attr}"
-            return node.attr, node.attr
-        return None
-
-    class _Visitor(ast.NodeVisitor):
-        def __init__(self) -> None:
-            self.scope_stack: list[str] = ["<module>"]
-            self.class_stack: list[str] = []
-
-        @property
-        def caller(self) -> str:
-            return self.scope_stack[-1]
-
-        def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
-            mod = node.module or ""
-            for alias in node.names:
-                if alias.name != "*":
-                    qual = f"{mod}.{alias.name}" if mod else alias.name
-                    _add(self.caller, alias.name, qual, "import_ref", node.lineno)
-
-        def visit_ClassDef(self, node: ast.ClassDef) -> None:
-            for dec in node.decorator_list:
-                self.visit(dec)
-                info = _expr_tail(dec.func if isinstance(dec, ast.Call) else dec)
-                if info:
-                    _add(self.caller, info[0], info[1], "decorator", getattr(dec, "lineno", node.lineno))
-            for base in node.bases:
-                info = _expr_tail(base)
-                if info:
-                    _add(self.caller, info[0], info[1], "inherit", getattr(base, "lineno", node.lineno))
-            self.class_stack.append(node.name)
-            self.scope_stack.append(node.name)
-            for item in node.body:
-                self.visit(item)
-            self.scope_stack.pop()
-            self.class_stack.pop()
-
-        def _visit_fn(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
-            for dec in node.decorator_list:
-                self.visit(dec)
-                info = _expr_tail(dec.func if isinstance(dec, ast.Call) else dec)
-                if info:
-                    _add(self.caller, info[0], info[1], "decorator", getattr(dec, "lineno", node.lineno))
-            qn = f"{self.class_stack[-1]}.{node.name}" if self.class_stack and self.caller == self.class_stack[-1] else node.name
-            self.scope_stack.append(qn)
-            for item in node.body:
-                self.visit(item)
-            self.scope_stack.pop()
-
-        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
-            self._visit_fn(node)
-
-        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
-            self._visit_fn(node)
-
-        def visit_Call(self, node: ast.Call) -> None:
-            fn = node.func
-            call_leaf = ""
-            if isinstance(fn, ast.Name):
-                call_leaf = fn.id
-                _add(self.caller, fn.id, aliases.get(fn.id, fn.id), "call", node.lineno)
-            elif isinstance(fn, ast.Attribute):
-                call_leaf = fn.attr
-                if isinstance(fn.value, ast.Name):
-                    obj = fn.value.id
-                    if obj in ("self", "cls") and self.class_stack:
-                        _add(self.caller, fn.attr, f"{self.class_stack[-1]}.{fn.attr}", "method_call", node.lineno)
-                    else:
-                        mapped = aliases.get(obj, obj)
-                        _add(self.caller, fn.attr, f"{mapped}.{fn.attr}", "attr_call", node.lineno)
-                else:
-                    _add(self.caller, fn.attr, fn.attr, "attr_call", node.lineno)
-
-            # Capture dynamic string-literal attribute targets (patch.object, monkeypatch.setattr, getattr/setattr/hasattr/delattr)
-            if call_leaf in ("object", "setattr", "delattr", "getattr", "hasattr"):
-                is_dynamic_helper = (
-                    (isinstance(fn, ast.Name) and call_leaf in ("getattr", "setattr", "hasattr", "delattr"))
-                    or (isinstance(fn, ast.Attribute) and call_leaf in ("object", "setattr", "delattr"))
-                )
-                if is_dynamic_helper:
-                    attr_node: ast.AST | None = node.args[1] if len(node.args) >= 2 else None
-                    if attr_node is None:
-                        for kw in node.keywords:
-                            if kw.arg in ("attribute", "name"):
-                                attr_node = kw.value
-                                break
-                    if isinstance(attr_node, ast.Constant) and isinstance(attr_node.value, str):
-                        attr_name = attr_node.value.strip()
-                        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", attr_name):
-                            obj_info = _expr_tail(node.args[0]) if node.args else None
-                            qual = f"{obj_info[1]}.{attr_name}" if obj_info else attr_name
-                            _add(self.caller, attr_name, qual, "dynamic_attr", node.lineno)
-            self.generic_visit(node)
-
-    _Visitor().visit(tree)
-    return refs
-
-
 def _parse_python(
     root: Path,
     rel: str,
@@ -965,7 +855,7 @@ def _parse_python(
     imported_files: list[tuple[str, int]] = []
     aliases: dict[str, str] = {}
     mod_cache = py_mod_cache if py_mod_cache is not None else {}
-    own_prefix = _own_py_prefix(rel)
+    own_prefix = _own_py_prefix(rel, py_prefixes)
 
     def _resolve_mod(mod: str, level: int = 0) -> str | None:
         if level > 0:
@@ -1070,6 +960,7 @@ def _parse_python(
         def __init__(self) -> None:
             self.scope_stack: list[str] = ["<module>"]
             self.class_stack: list[str] = []
+            self._skip_const_nodes: set[int] = set()
 
         @property
         def caller(self) -> str:
@@ -1109,11 +1000,11 @@ def _parse_python(
                 imported_files.append((sub_target, node.lineno))
 
         def visit_Name(self, node: ast.Name) -> None:
-            if isinstance(node.ctx, ast.Load) and PY_CONST_NAME_RE.match(node.id):
+            if id(node) not in self._skip_const_nodes and isinstance(node.ctx, ast.Load) and PY_CONST_NAME_RE.match(node.id):
                 _add_ref(self.caller, node.id, aliases.get(node.id, node.id), "const_ref", node.lineno)
 
         def visit_Attribute(self, node: ast.Attribute) -> None:
-            if isinstance(node.ctx, ast.Load) and PY_CONST_NAME_RE.match(node.attr):
+            if id(node) not in self._skip_const_nodes and isinstance(node.ctx, ast.Load) and PY_CONST_NAME_RE.match(node.attr):
                 base = _expr_tail(node.value)
                 qual = f"{base[1]}.{node.attr}" if base else node.attr
                 _add_ref(self.caller, node.attr, qual, "const_ref", node.lineno)
@@ -1195,7 +1086,11 @@ def _parse_python(
                             obj_info = _expr_tail(node.args[0]) if node.args else None
                             qual = f"{obj_info[1]}.{attr_name}" if obj_info else attr_name
                             _add_ref(self.caller, attr_name, qual, "dynamic_attr", node.lineno)
-            self.generic_visit(node)
+            self._skip_const_nodes.add(id(fn))
+            try:
+                self.generic_visit(node)
+            finally:
+                self._skip_const_nodes.discard(id(fn))
 
     _Visitor().visit(tree)
 

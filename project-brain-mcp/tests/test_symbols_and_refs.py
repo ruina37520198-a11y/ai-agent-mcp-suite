@@ -691,9 +691,18 @@ class SymbolsAndRefsTests(unittest.TestCase):
         )
         self._put(
             "scripts/run.sh",
-            "setup_env() {\n"
+            "setup_env()\n"
+            "{\n"
             "    echo \"$MY_DATA_DIR\"\n"
             "}\n",
+        )
+        # Uppercase callable should emit a single call ref (not duplicated with const_ref)
+        self._put(
+            "pkg-a/src/mypkg/factory.py",
+            "def MY_FACTORY():\n"
+            "    return 1\n"
+            "def use_factory():\n"
+            "    return MY_FACTORY()\n",
         )
 
         # Nested src/ imported_by + test_covers now connect in brain_edit_brief!
@@ -710,11 +719,16 @@ class SymbolsAndRefsTests(unittest.TestCase):
         self.assertIn(("pkg-a/src/mypkg/paths.py", "resolve_dir", "high"), ref_pairs)
         self.assertIn(("pkg-a/src/mypkg/legacy.py", "migrate", "high"), ref_pairs)
 
-        # PowerShell and Bash scripts found by search_code with enclosing function callers!
+        # PowerShell and Bash (next-line brace) scripts found by search_code with enclosing function callers!
         sc = search_code(self.root, "MY_DATA_DIR")
         hits = {(m["file_path"], m["caller"]) for m in sc["matches"]}
         self.assertIn(("Start-App.ps1", "Get-CliStrings"), hits)
         self.assertIn(("scripts/run.sh", "setup_env"), hits)
+
+        # Uppercase callable emits exactly 1 ref on the call line (no duplicate const_ref)
+        f_refs = find_references(self.root, "MY_FACTORY", definition_file="pkg-a/src/mypkg/factory.py")
+        self.assertEqual(f_refs["count"], 1)
+        self.assertEqual(f_refs["references"][0]["ref_kind"], "call")
 
 
 if __name__ == "__main__":

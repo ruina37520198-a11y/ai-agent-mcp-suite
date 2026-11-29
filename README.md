@@ -11,7 +11,7 @@ Both packages use **Python >= 3.10 standard library only** (`dependencies = []`)
 
 ---
 
-## Measured Benchmarks (`project-brain-mcp` v0.7.1)
+## Measured Benchmarks (`project-brain-mcp` v0.7.2)
 
 Real-world A/B evaluation using identical read-only prompts on the same model tier (`gemini-4-neon-high`), covering both **warm initialized repos with `.md` contracts** and **cold-start uninitialized external repos (SWE-bench Pro)**:
 

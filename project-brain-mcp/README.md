@@ -24,7 +24,7 @@ When repositories grow past dozens of Markdown files, AI coding agents either:
 
 ---
 
-## Measured Results (v0.7.1)
+## Measured Results (v0.7.2)
 
 | Benchmark Scenario (Same Model `gemini-4-neon-high`) | Baseline | **Project Brain** | Improvement |
 | --- | ---: | ---: | ---: |

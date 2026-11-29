@@ -1,6 +1,6 @@
-# Project Brain v0.7.1 Benchmark & Evaluation Report
+# Project Brain v0.7.2 Benchmark & Evaluation Report
 
-> 本報告完整記錄 `project-brain-mcp` 從 v0.1 到 **v0.7.1** 在兩大截然不同場景下的實測數據：**（A）已建好 `.md` 文件與契約的暖機專案（主場環境）**，以及 **（B）完全陌生、零設定、含首次冷啟動建索引的外部大型開源倉庫（SWE-bench Pro 五輪 40 題／四輪完全未見題庫 32 題累計、64+ 場次跨語言壓力測試，最高達 15,124 檔）**。
+> 本報告完整記錄 `project-brain-mcp` 從 v0.1 到 **v0.7.2** 在兩大截然不同場景下的實測數據：**（A）已建好 `.md` 文件與契約的暖機專案（主場環境）**，以及 **（B）完全陌生、零設定、含首次冷啟動建索引的外部大型開源倉庫（SWE-bench Pro 五輪 40 題／四輪完全未見題庫 32 題累計、64+ 場次跨語言壓力測試，最高達 15,124 檔）**。
 
 ## Test Environment & Methodology
 

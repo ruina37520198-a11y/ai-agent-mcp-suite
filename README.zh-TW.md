@@ -11,7 +11,7 @@
 
 ---
 
-## 實測效能與 Token 節省數據（`project-brain-mcp` v0.7.1）
+## 實測效能與 Token 節省數據（`project-brain-mcp` v0.7.2）
 
 以相同模型等級（`gemini-4-neon-high`）與相同唯讀調查題目進行真實多代理對照實測，同時涵蓋**已建好 `.md` 文件與契約的暖機主場環境**，以及**完全陌生零設定的外部大型開源倉庫（SWE-bench Pro 壓力測試）**：
 

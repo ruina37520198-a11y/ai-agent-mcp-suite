@@ -125,23 +125,24 @@ class CoreRoutingAndConcurrencyTests(unittest.TestCase):
             f"    print('LOCKED', flush=True)\n"
             f"    time.sleep(1.2)\n"
         )
-        proc = subprocess.Popen(
+        with subprocess.Popen(
             [sys.executable, "-c", holder_code, str(lock_file)],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-        )
-        try:
-            line = proc.stdout.readline().strip()
-            self.assertEqual(line, "LOCKED")
-            with self.assertRaises(LockTimeoutError):
-                with file_lock(lock_file, blocking=True, timeout_sec=0.15):
-                    pass
-            # Non-blocking returns False without raising
-            with file_lock(lock_file, blocking=False) as got:
-                self.assertFalse(got)
-        finally:
-            proc.wait(timeout=10)
+        ) as proc:
+            try:
+                assert proc.stdout is not None
+                line = proc.stdout.readline().strip()
+                self.assertEqual(line, "LOCKED")
+                with self.assertRaises(LockTimeoutError):
+                    with file_lock(lock_file, blocking=True, timeout_sec=0.15):
+                        pass
+                # Non-blocking returns False without raising
+                with file_lock(lock_file, blocking=False) as got:
+                    self.assertFalse(got)
+            finally:
+                proc.wait(timeout=10)
 
     def test_multiprocess_concurrent_writes(self) -> None:
         src_dir = str(Path(__file__).resolve().parents[1] / "src")
