@@ -23,17 +23,18 @@ When repositories grow past dozens of Markdown files, AI coding agents either:
 
 ---
 
-## Measured Results (v0.2.0)
+## Measured Results (v0.6.0)
 
-| Benchmark Scenario (Same Model `gemini-4-neon-high`) | Without Brain | Project Brain v0.2 | Improvement |
+| Benchmark Scenario (Same Model `gemini-4-neon-high`) | Baseline | **Project Brain** | Improvement |
 | --- | ---: | ---: | ---: |
-| 3 intra-repo tasks (~2,885 files): wall-clock time | 848.0 s | **338.0 s** | **2.51x faster (-60.1%)** |
-| 3 intra-repo tasks: uncached input / cache-read tokens | 1.64M / 12.05M | **201K / 892K** | **-87.8% / -92.6%** |
-| External zero-config repo (`root="..."`, no config): wall-clock | 274.0 s | **128.0 s** | **2.14x faster (-53.3%)** |
-| External zero-config repo: uncached input / cache-read tokens | 188K / 2.32M | **56K / 274K** | **-70.2% / -88.2%** |
+| **Warm repo with `.md` contracts** (~2,885 files, 3 tasks): wall-clock | 848.0 s | **338.0 s** | **2.51x faster (-60.1%)** |
+| Warm repo with `.md` contracts: uncached / cache-read tokens | 1.64M / 12.05M | **201K / 892K** | **-87.8% / -92.6%** |
+| Small zero-config external repo (`root="..."`): wall-clock & tokens | 274.0 s / 188K | **128.0 s / 56K** | **2.14x faster / -70.2% unc.** |
+| **Cold-start SWE-bench Pro** (24 unseen external tasks vs strong `git grep`) | 422 turns / 25.09M cache | **372 turns / 20.29M cache** | **-11.8% turns / -19.1% cache / +3.3 pts prec** |
 | Direct warm query latency (`brief` / `overview` / `docs` / `issues`) | 536–1,751 ms (v0.1) | **2.0–13.5 ms** | **129x–320x faster** |
+| Parallel cold-start indexing (`ansible` 3,467 indexed files) | 22.63 s (v0.4) | **1.86–3.15 s** | **7.2x–12.2x faster** |
 
-See full per-task tables and methodology in [docs/BENCHMARK.md](docs/BENCHMARK.md).
+See full 4-round (32-task) tables and methodology in [docs/BENCHMARK.md](docs/BENCHMARK.md).
 
 ---
 
