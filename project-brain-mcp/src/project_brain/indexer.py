@@ -44,6 +44,8 @@ GO_CONST_DECL_RE = re.compile(r"^const\s+([A-Za-z_][A-Za-z0-9_]{2,})\b", re.MULT
 GO_VAR_DECL_RE = re.compile(r"^var\s+([A-Za-z_][A-Za-z0-9_]{2,})\b", re.MULTILINE)
 GO_BLOCK_ITEM_RE = re.compile(r"^\t([A-Za-z_][A-Za-z0-9_]{2,})\s*(?:=|[A-Za-z_*\[\]])", re.MULTILINE)
 JS_IMPORT_RE = re.compile(r"""(?:import\s+.*?\s+from\s+|require\s*\(\s*)['"]([^'"]+)['"]""")
+JS_REEXPORT_RE = re.compile(r"""^\s*export\s+(?:\*|\{([^}]*)\})\s+from\s+['"]([^'"]+)['"]""")
+JS_REEXPORT_ALIAS_RE = re.compile(r"\b([A-Za-z_$][A-Za-z0-9_$]*)\s+as\s+([A-Za-z_$][A-Za-z0-9_$]*)\b")
 JS_API_CALL_RE = re.compile(r"""(?:fetch|axios\.[a-z]+|EventSource|WebSocket)\s*\(\s*[`'"]([^`'"]*?/(?:api|v\d+|vt)/[^`'"$?]+)""")
 JS_API_LIT_RE = re.compile(r"""[`'"](/(?:api|v\d+|vt)/[A-Za-z0-9_./${}-]+)[`'"]""")
 I18N_KEY_RE = re.compile(r"""(?:data-i18n\s*=\s*["']|\bt\s*\(\s*["'])([A-Za-z0-9_.-]+)["']""")
@@ -576,14 +578,17 @@ def _find_js_fn_end_line(masked_lines: list[str], start_lineno: int, paren_col: 
             after_arrow = tail[arrow_pos + 2 :]
             b_pos = after_arrow.find("{")
             p_pos = after_arrow.find("(")
-            if b_pos != -1 and (p_pos == -1 or b_pos < p_pos):
-                return _find_brace_end_line(masked_lines, cur + 1, c0 + arrow_pos + 2 + b_pos)
-            if p_pos != -1:
-                return _find_brace_end_line(masked_lines, cur + 1, c0 + arrow_pos + 2 + p_pos, "(", ")")
+            sq_pos = after_arrow.find("[")
+            cands = [(pos, ch_o, ch_c) for pos, ch_o, ch_c in ((b_pos, "{", "}"), (p_pos, "(", ")"), (sq_pos, "[", "]")) if pos != -1]
+            if cands:
+                pos, ch_o, ch_c = min(cands, key=lambda x: x[0])
+                return _find_brace_end_line(masked_lines, cur + 1, c0 + arrow_pos + 2 + pos, ch_o, ch_c)
             if cur + 1 < n:
                 nxt = masked_lines[cur + 1].lstrip()
                 if nxt.startswith("("):
                     return _find_brace_end_line(masked_lines, cur + 2, 0, "(", ")")
+                if nxt.startswith("["):
+                    return _find_brace_end_line(masked_lines, cur + 2, 0, "[", "]")
                 return _find_brace_end_line(masked_lines, cur + 2, 0)
             return cur + 1
         b_pos = tail.find("{")
@@ -1114,6 +1119,9 @@ def _parse_python(
 
 
 _TS_IFACE_METHOD_RE = re.compile(r"^\s*(?:readonly\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>{}]*>)?\s*\(([^)]*)\)")
+_TS_CLASS_ARROW_FIELD_RE = re.compile(
+    r"^\s*(?:(?:public|private|protected|readonly|static)\s+)*([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?\("
+)
 
 
 def _parse_web(
@@ -1192,6 +1200,17 @@ def _parse_web(
             if me:
                 end_ln = _find_brace_end_line(masked, idx)
                 symbols.append((me.group(1), me.group(1), "js_enum", idx, end_ln, f"enum {me.group(1)}", ""))
+        if "export " in line and "from " in line:
+            mre = JS_REEXPORT_RE.match(line)
+            if mre:
+                spec = mre.group(2)
+                resolved = _resolve_web_import_in_set(disk_set, rel, spec) if disk_set else spec
+                edges.append((resolved, "js_reexport", idx))
+                if mre.group(1):
+                    for ma_re in JS_REEXPORT_ALIAS_RE.finditer(mre.group(1)):
+                        alias_n = ma_re.group(2)
+                        if alias_n not in _REF_SKIP_NAMES:
+                            symbols.append((alias_n, alias_n, "js_reexport", idx, idx, f"export as {alias_n}", ""))
         if "from " in line or "require(" in line or "require (" in line:
             for mi in JS_IMPORT_RE.finditer(line):
                 spec = mi.group(1)
@@ -1216,8 +1235,20 @@ def _parse_web(
                 m_end = _find_brace_end_line(masked, body_open_ln)
                 symbols.append((m_name, f"{cls_name}.{m_name}", "js_method", ln, m_end, f"{m_name}({m_params})", ""))
                 ln = max(ln + 1, m_end + 1)
-            else:
-                ln += 1
+                continue
+            mline_c = masked[ln - 1]
+            if "=" in mline_c and "(" in mline_c:
+                maf = _TS_CLASS_ARROW_FIELD_RE.match(mline_c)
+                if maf and maf.group(1) not in _REF_SKIP_NAMES:
+                    has_arrow = any("=>" in masked[k] for k in range(ln - 1, min(max_ln, ln + 8)))
+                    if has_arrow:
+                        m_name = maf.group(1)
+                        p_col = mline_c.find("(", maf.end(1))
+                        m_end = _find_js_fn_end_line(masked, ln, p_col) if p_col != -1 else ln
+                        symbols.append((m_name, f"{cls_name}.{m_name}", "js_method", ln, m_end, f"{m_name} = (...) =>", ""))
+                        ln = max(ln + 1, m_end + 1)
+                        continue
+            ln += 1
 
     for iface_name, i_start, i_end in interface_spans:
         max_ln = min(i_end, len(lines))
@@ -1630,9 +1661,9 @@ def build_or_update_index(
                 conn.execute("DELETE FROM docs_tok_fts WHERE path=?", (rel,))
                 conn.execute("DELETE FROM issues WHERE source_file=?", (rel,))
 
-            chunk_size = 256
+            chunk_size = 128
             use_pool = len(to_update) >= 16
-            executor = ThreadPoolExecutor(max_workers=min(12, len(to_update))) if use_pool else None
+            executor = ThreadPoolExecutor(max_workers=min(8, len(to_update))) if use_pool else None
             try:
                 for start in range(0, len(to_update), chunk_size):
                     chunk = to_update[start : start + chunk_size]

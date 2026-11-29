@@ -1,6 +1,7 @@
 """Targeted edit briefing, cross-language code graph queries, tiered FTS5 search, issues, and coordination view."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
@@ -407,11 +408,17 @@ def get_edit_brief(
 
 
 def _query_code_graph_in_conn(
+    root_p: Path,
+    cfg: dict[str, Any],
     conn: sqlite3.Connection,
     q: str,
     *,
     kind: str = "auto",
     limit: int = 15,
+    include_body: bool = False,
+    include_refs: bool = False,
+    max_body_lines: int = 60,
+    max_refs: int = 10,
 ) -> dict[str, Any]:
     like_q = f"%{q}%"
     bucket_limit = max(5, min(limit, 10)) if kind == "auto" else limit
@@ -421,9 +428,10 @@ def _query_code_graph_in_conn(
 
     if kind in ("auto", "symbol", "file"):
         rows = conn.execute(
-            "SELECT file_path, name, qualname, kind, lineno, signature, doc_summary FROM symbols "
-            "WHERE name LIKE ? OR qualname LIKE ? OR file_path LIKE ? ORDER BY file_path, lineno LIMIT ?",
-            (like_q, like_q, like_q, bucket_limit),
+            "SELECT file_path, name, qualname, kind, lineno, end_lineno, signature, doc_summary FROM symbols "
+            "WHERE name LIKE ? OR qualname LIKE ? OR file_path LIKE ? "
+            "ORDER BY CASE WHEN name=? OR qualname=? OR qualname LIKE ? THEN 0 ELSE 1 END, file_path, lineno LIMIT ?",
+            (like_q, like_q, like_q, q, q, f"%.{q}", bucket_limit),
         ).fetchall()
         sym_rows = [dict(r) for r in rows]
 
@@ -447,13 +455,43 @@ def _query_code_graph_in_conn(
             ).fetchall()
         ]
 
-    return {
+    if include_body and sym_rows:
+        body_cap = max(10, min(int(max_body_lines), 120))
+        for item in sym_rows[:3]:
+            s_ln = int(item.get("lineno") or 1)
+            e_ln = int(item.get("end_lineno") or s_ln)
+            body, trunc = _read_safe_lines(root_p, cfg, item["file_path"], s_ln, e_ln, max_lines=body_cap)
+            if body is not None:
+                item["body"] = body
+                if trunc:
+                    item["body_truncated"] = True
+
+    out: dict[str, Any] = {
         "query": q,
         "kind": kind,
         "symbols": sym_rows,
         "edges": edge_rows,
         "api_links": api_rows,
     }
+
+    if include_refs and q and not q.startswith("/"):
+        exact_files = {s["file_path"] for s in sym_rows if s["name"] == q or s["qualname"] == q or s["qualname"].endswith(f".{q}")}
+        def_f = next(iter(exact_files)) if len(exact_files) == 1 else ""
+        ref_res = _find_references_in_conn(
+            root_p,
+            cfg,
+            conn,
+            q,
+            definition_file=def_f,
+            include_snippets=True,
+            limit=max(1, min(int(max_refs), 30)),
+        )
+        out["total_references"] = ref_res["total_matches"]
+        out["references"] = ref_res["references"]
+        if ref_res.get("truncated"):
+            out["references_truncated"] = True
+
+    return out
 
 
 def query_code_graph(
@@ -463,21 +501,54 @@ def query_code_graph(
     queries: list[str] | None = None,
     kind: str = "auto",
     limit: int = 15,
+    include_body: bool = False,
+    include_refs: bool = False,
+    max_body_lines: int = 60,
+    max_refs: int = 10,
     ttl_sec: float = 0.0,
     db_path: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Query symbols, reverse dependents, tests, or API route links in the code graph (supports batch queries)."""
+    """Query symbols, reverse dependents, tests, or API route links in the code graph (supports batch & 1-shot compound mode)."""
     batch = [str(x).strip() for x in (queries or []) if str(x).strip()]
     q = (query or "").strip()
     if not batch and not q:
         raise BrainError("query or queries must not be empty")
-    _, _, conn = open_readonly_or_refresh(root, db_path, ttl_sec=ttl_sec)
+    root_p, cfg, conn = open_readonly_or_refresh(root, db_path, ttl_sec=ttl_sec)
     try:
         if batch:
             per_lim = max(3, min(limit, 8))
-            results = [_query_code_graph_in_conn(conn, item, kind=kind, limit=per_lim) for item in batch[:12]]
-            return {"queries": batch[:12], "kind": kind, "count": len(results), "results": results}
-        return _query_code_graph_in_conn(conn, q, kind=kind, limit=limit)
+            per_refs = max(3, min(max_refs, 8))
+            results = [
+                _query_code_graph_in_conn(
+                    root_p,
+                    cfg,
+                    conn,
+                    item,
+                    kind=kind,
+                    limit=per_lim,
+                    include_body=include_body,
+                    include_refs=include_refs,
+                    max_body_lines=max_body_lines,
+                    max_refs=per_refs,
+                )
+                for item in batch[:12]
+            ]
+            resp: dict[str, Any] = {"queries": batch[:12], "kind": kind, "count": len(results), "results": results}
+            if len(batch) > 12:
+                resp["truncated_queries"] = len(batch) - 12
+            return resp
+        return _query_code_graph_in_conn(
+            root_p,
+            cfg,
+            conn,
+            q,
+            kind=kind,
+            limit=limit,
+            include_body=include_body,
+            include_refs=include_refs,
+            max_body_lines=max_body_lines,
+            max_refs=max_refs,
+        )
     finally:
         conn.close()
 
@@ -925,11 +996,22 @@ def _find_references_in_conn(
     importing_files: set[str] = set()
     if def_files:
         marks = ",".join("?" for _ in def_files)
+        barrel_files: set[str] = set()
         for er in conn.execute(
-            f"SELECT DISTINCT src_file FROM edges WHERE dst_target IN ({marks})",
+            f"SELECT DISTINCT src_file, kind FROM edges WHERE dst_target IN ({marks})",
             tuple(sorted(def_files)),
         ).fetchall():
             importing_files.add(er["src_file"])
+            if er["kind"] == "js_reexport":
+                barrel_files.add(er["src_file"])
+        # 2-hop expansion through barrel `re-export` files (e.g. index.ts -> consumer.tsx)
+        if barrel_files:
+            b_marks = ",".join("?" for _ in barrel_files)
+            for er2 in conn.execute(
+                f"SELECT DISTINCT src_file FROM edges WHERE dst_target IN ({b_marks})",
+                tuple(sorted(barrel_files)),
+            ).fetchall():
+                importing_files.add(er2["src_file"])
 
     ref_clauses = ["target_name=?"]
     ref_params: list[Any] = [leaf]
@@ -1046,7 +1128,10 @@ def find_references(
                 )
                 for item in batch[:10]
             ]
-            return {"queries": batch[:10], "count": len(results), "results": results}
+            resp_b: dict[str, Any] = {"queries": batch[:10], "count": len(results), "results": results}
+            if len(batch) > 10:
+                resp_b["truncated_queries"] = len(batch) - 10
+            return resp_b
         single_lim = 20 if limit is None else max(1, min(int(limit), 200))
         return _find_references_in_conn(
             root_p,
@@ -1057,6 +1142,181 @@ def find_references(
             relative_path=relative_path,
             include_snippets=include_snippets,
             limit=single_lim,
+        )
+    finally:
+        conn.close()
+
+
+def _enclosing_symbol_for_line(conn: sqlite3.Connection, rel_path: str, lineno: int) -> str:
+    row = conn.execute(
+        "SELECT qualname FROM symbols "
+        "WHERE file_path=? AND lineno<=? AND end_lineno>=? "
+        "ORDER BY (end_lineno - lineno) ASC, lineno DESC LIMIT 1",
+        (rel_path, lineno, lineno),
+    ).fetchone()
+    return str(row["qualname"]) if row else "<module>"
+
+
+def _search_code_in_conn(
+    root_p: Path,
+    conn: sqlite3.Connection,
+    candidate_paths: list[str],
+    q: str,
+    *,
+    regex: bool = False,
+    case_sensitive: bool = False,
+    limit: int = 25,
+) -> dict[str, Any]:
+    cap = max(1, min(int(limit), 80))
+    if regex:
+        flags = 0 if case_sensitive else re.IGNORECASE
+        try:
+            rx = re.compile(q, flags)
+        except re.error as exc:
+            raise BrainError(f"Invalid regex '{q}': {exc}") from exc
+        needle = ""
+    else:
+        rx = None
+        needle = q if case_sensitive else q.casefold()
+
+    def _scan_one(rel: str) -> list[tuple[str, int, str]]:
+        fp = root_p / rel
+        try:
+            raw = fp.read_bytes()
+        except OSError:
+            return []
+        if b"\x00" in raw[:1024]:
+            return []
+        text = raw.decode("utf-8-sig", errors="replace")
+        # Fast whole-file pre-check before splitting lines
+        if rx is None:
+            hay = text if case_sensitive else text.casefold()
+            if needle not in hay:
+                return []
+        elif not rx.search(text):
+            return []
+        hits: list[tuple[str, int, str]] = []
+        for idx, line in enumerate(text.splitlines(), 1):
+            matched = bool(rx.search(line)) if rx is not None else (needle in (line if case_sensitive else line.casefold()))
+            if matched:
+                snip = line.strip()
+                if len(snip) > 160:
+                    snip = snip[:157] + "..."
+                hits.append((rel, idx, snip))
+                if len(hits) >= 8:
+                    break
+        return hits
+
+    raw_hits: list[tuple[str, int, str]] = []
+    truncated = False
+    scanned = 0
+    # Stream in small bounded chunks (<=4 I/O threads only for >100 files) and early-stop at cap -> <2MB peak RAM
+    if len(candidate_paths) > 100:
+        batch_sz = 32
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            for start in range(0, len(candidate_paths), batch_sz):
+                chunk = candidate_paths[start : start + batch_sz]
+                for file_hits in ex.map(_scan_one, chunk):
+                    scanned += 1
+                    if file_hits:
+                        raw_hits.extend(file_hits)
+                if len(raw_hits) >= cap:
+                    truncated = True
+                    break
+    else:
+        for rel in candidate_paths:
+            scanned += 1
+            file_hits = _scan_one(rel)
+            if file_hits:
+                raw_hits.extend(file_hits)
+                if len(raw_hits) >= cap:
+                    truncated = True
+                    break
+
+    matches = [
+        {
+            "file_path": rel,
+            "lineno": ln,
+            "caller": _enclosing_symbol_for_line(conn, rel, ln),
+            "snippet": snip,
+        }
+        for rel, ln, snip in raw_hits[:cap]
+    ]
+    out: dict[str, Any] = {
+        "query": q,
+        "count": len(matches),
+        "scanned_files": scanned,
+        "matches": matches,
+    }
+    if truncated or len(raw_hits) > cap:
+        out["truncated"] = True
+    return out
+
+
+def search_code(
+    root: Path | str | None,
+    query: str = "",
+    *,
+    queries: list[str] | None = None,
+    regex: bool = False,
+    case_sensitive: bool = False,
+    relative_path: str = "",
+    lang: str = "",
+    limit: int = 25,
+    ttl_sec: float = 0.0,
+    db_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Low-RAM streaming literal/regex code search annotated with enclosing symbol callers (zero SQLite FTS bloat)."""
+    batch = [str(x).strip() for x in (queries or []) if str(x).strip()]
+    single = (query or "").strip()
+    if not batch and not single:
+        raise BrainError("query or queries must not be empty")
+    chk = [relative_path] if relative_path.strip() else None
+    root_p, cfg, conn = open_readonly_or_refresh(root, db_path, ttl_sec=ttl_sec, check_paths=chk)
+    try:
+        clauses = ["lang != 'md'"]
+        params: list[Any] = []
+        if relative_path.strip():
+            rel_scope = _normalize_targets(root_p, cfg, [relative_path])[0]
+            clauses.append("(path=? OR path LIKE ?)")
+            params.extend([rel_scope, f"{rel_scope}/%"])
+        if lang.strip():
+            norm_lang = lang.strip().lstrip(".").casefold()
+            clauses.append("lang=?")
+            params.append(norm_lang)
+        candidate_paths = [
+            str(r["path"])
+            for r in conn.execute(
+                f"SELECT path FROM files WHERE {' AND '.join(clauses)} ORDER BY path",
+                params,
+            ).fetchall()
+        ]
+        if batch:
+            per_lim = max(3, min(int(limit), 20))
+            results = [
+                _search_code_in_conn(
+                    root_p,
+                    conn,
+                    candidate_paths,
+                    item,
+                    regex=regex,
+                    case_sensitive=case_sensitive,
+                    limit=per_lim,
+                )
+                for item in batch[:6]
+            ]
+            resp: dict[str, Any] = {"queries": batch[:6], "count": len(results), "results": results}
+            if len(batch) > 6:
+                resp["truncated_queries"] = len(batch) - 6
+            return resp
+        return _search_code_in_conn(
+            root_p,
+            conn,
+            candidate_paths,
+            single,
+            regex=regex,
+            case_sensitive=case_sensitive,
+            limit=limit,
         )
     finally:
         conn.close()

@@ -20,6 +20,7 @@ from project_brain.briefing import (
     get_symbols_overview,
     query_code_graph,
     query_issues,
+    search_code,
     search_docs,
 )
 from project_brain.config import list_presets, load_config, resolve_root
@@ -90,8 +91,9 @@ _BASE_TOOLS = [
     {
         "name": "brain_code_graph",
         "description": (
-            "Query symbols (including constants/enums), reverse callers/importers, API routes <-> frontend callers, and covering tests. "
-            "Prefer `queries` array to batch-query multiple symbols/files in ONE call."
+            "Query symbols (including constants/enums/interfaces/re-exports), reverse callers/importers, API routes <-> frontend callers, and covering tests. "
+            "Prefer `queries` array to batch-query multiple symbols/files in ONE call. "
+            "Pass `include_body=true` and/or `include_refs=true` for a 1-shot compound lookup (definitions + bodies + ranked cross-file callers in one round-trip)."
         ),
         "inputSchema": {
             "type": "object",
@@ -104,6 +106,18 @@ _BASE_TOOLS = [
                 },
                 "kind": {"type": "string", "enum": ["auto", "symbol", "file", "dependents", "tests", "api"], "default": "auto"},
                 "limit": {"type": "integer", "default": 15},
+                "include_body": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Attach source body slices for top matched symbols in the same call.",
+                },
+                "include_refs": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Attach ranked cross-file caller references for each query in the same call.",
+                },
+                "max_body_lines": {"type": "integer", "default": 60},
+                "max_refs": {"type": "integer", "default": 10},
             },
             "required": [],
         },
@@ -174,6 +188,31 @@ _BASE_TOOLS = [
                 "relative_path": {"type": "string", "default": "", "description": "Optional search scope file or folder."},
                 "include_snippets": {"type": "boolean", "default": True},
                 "limit": {"type": "integer", "default": 20},
+            },
+            "required": [],
+        },
+    },
+    {
+        "name": "brain_search_code",
+        "description": (
+            "Low-RAM streaming literal or regex search across indexed source files (automatically skipping ignored/binary/locale dirs) "
+            "that annotates every hit with its enclosing symbol (`caller`, e.g. Class.method). "
+            "Use for error messages, event/socket strings, UI labels, config keys, or comments without falling back to shell grep."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "default": "", "description": "Literal text or regex pattern to search in source code."},
+                "queries": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Batch list of up to 6 patterns to search in ONE call.",
+                },
+                "regex": {"type": "boolean", "default": False, "description": "Treat query as regex (default False = fast literal substring)."},
+                "case_sensitive": {"type": "boolean", "default": False},
+                "relative_path": {"type": "string", "default": "", "description": "Optional repo-relative file or folder scope."},
+                "lang": {"type": "string", "default": "", "description": "Optional extension filter (e.g. 'py', 'ts', 'tsx', 'go', 'js')."},
+                "limit": {"type": "integer", "default": 25},
             },
             "required": [],
         },
@@ -429,6 +468,10 @@ def _dispatch_tool(root: Path, db_path: Path | None, name: str, args: dict[str, 
             queries=args.get("queries") or None,
             kind=str(args.get("kind", "auto")),
             limit=int(args.get("limit", 15)),
+            include_body=bool(args.get("include_body", False)),
+            include_refs=bool(args.get("include_refs", False)),
+            max_body_lines=int(args.get("max_body_lines", 60)),
+            max_refs=int(args.get("max_refs", 10)),
             db_path=target_db,
             ttl_sec=ttl_sec,
         )
@@ -466,6 +509,19 @@ def _dispatch_tool(root: Path, db_path: Path | None, name: str, args: dict[str, 
             relative_path=str(args.get("relative_path", "")),
             include_snippets=bool(args.get("include_snippets", True)),
             limit=(int(raw_lim) if raw_lim is not None else None),
+            db_path=target_db,
+            ttl_sec=ttl_sec,
+        )
+    if name == "brain_search_code":
+        return search_code(
+            target_root,
+            str(args.get("query", "")),
+            queries=args.get("queries") or None,
+            regex=bool(args.get("regex", False)),
+            case_sensitive=bool(args.get("case_sensitive", False)),
+            relative_path=str(args.get("relative_path", "")),
+            lang=str(args.get("lang", "")),
+            limit=int(args.get("limit", 25)),
             db_path=target_db,
             ttl_sec=ttl_sec,
         )
@@ -537,12 +593,13 @@ def handle_message(root: Path, msg: dict[str, Any], *, db_path: Path | None = No
         try:
             payload = _dispatch_tool(root, db_path, tname, targs)
             is_batch_call = (
-                tname in ("brain_code_graph", "brain_find_references", "brain_find_symbol")
+                tname in ("brain_code_graph", "brain_find_references", "brain_find_symbol", "brain_search_code")
                 and len(targs.get("queries") or targs.get("name_paths") or []) >= 2
             )
+            is_compound_graph = tname == "brain_code_graph" and (targs.get("include_body") or targs.get("include_refs"))
             if tname == "brain_edit_brief" and targs.get("symbols"):
                 default_budget = 14000
-            elif is_batch_call:
+            elif is_batch_call or is_compound_graph:
                 default_budget = 16000
             else:
                 default_budget = 10000

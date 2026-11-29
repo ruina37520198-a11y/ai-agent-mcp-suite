@@ -16,7 +16,8 @@
 
 **Project Brain 的做法：**
 - **`brain_edit_brief`**：傳入你要改的檔案路徑（並可選填 `symbols=["MyClass.run"]`），一次只吐出「跟這幾個檔案相關的契約規則、上下游程式碼呼叫鏈（Python / JS / TS / HTML / C# / Go / Rust）、對應測試、未結案議題、目標符號本體與跨檔呼叫者，以及同事認領狀態」。
-- **`brain_symbols_overview` / `brain_find_symbol` / `brain_find_references`**：免啟動 LSP 即可查精簡檔案大綱（預設只回傳 `qualname`／`kind`／`lines`，按需再加 `include_signature=True`）、支援 `name_paths=[...]` 單次批次查多個符號本體，以及追跨檔呼叫、繼承與動態字串引用（涵蓋 `patch.object`／`monkeypatch.setattr`／`getattr`）。
+- **`brain_code_graph` 與 `brain_search_code`**：支援一次到位複合查詢（`include_body=True, include_refs=True` 約 `22 ms`／峰值 `0.3 MB` RAM 一次取回定義本體＋跨檔呼叫者），以及低記憶體串流字面／正則搜碼（`brain_search_code`，零 SQLite 全文膨脹、約 `259 ms` 掃過 1,549 檔、峰值 `3.4 MB` 用完即釋放，並自動標註每筆命中所屬 `Class.method`）。
+- **`brain_symbols_overview` / `brain_find_symbol` / `brain_find_references`**：免啟動 LSP 即可查精簡檔案大綱（預設只回傳 `qualname`／`kind`／`lines`，按需再加 `include_signature=True`）、支援 `name_paths=[...]` 單次批次查多個符號本體，以及結合 `re-export` 2-hop 匯入圖譜的跨檔呼叫、繼承與動態字串引用（涵蓋 `patch.object`／`monkeypatch.setattr`／`getattr`）。
 - **`brain_search_docs` 與 `brain_issues`**：內建支援中文 trigram 與分詞雙引擎 FTS5。預設 `scope="active"` 只檢索 `AGENTS.md`、現行文件、問題清單、Skills 與模組 README；`docs/archive/`、`docs/logs/`、未歸檔草稿與隱藏 dot 資料夾預設完全隔離。`brain_issues` 支援 `keywords=[...]` 單次多關鍵字 OR 查詢。
 - **`brain_guard`**：在 commit 前直接讀取 **Git 暫存區實際 blob（`git diff -z` + `git show :<path>`）**，攔截 API Key／私鑰外洩、寫死個人路徑、禁提交檔案與你自己定義的規則。
 - **低延遲唯讀查詢**：MCP 預設採用唯讀 SQLite URI 連線＋快取 TTL（`PROJECT_BRAIN_REFRESH_TTL`，預設 `3.0` 秒）搭配目標檔案即時 `O(k)` mtime 檢查，避免連續查詢反覆掃描整個倉庫，同時確保剛改過的檔案立刻刷新。

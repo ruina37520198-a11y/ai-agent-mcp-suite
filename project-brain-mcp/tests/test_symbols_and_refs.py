@@ -543,6 +543,88 @@ class SymbolsAndRefsTests(unittest.TestCase):
         rb = find_references(self.root, name_paths=["Engine.reset", "RoomView"], limit=30, include_snippets=False)
         self.assertGreater(rb["results"][0]["count"], 12)
 
+    def test_v070_compound_code_graph_search_code_reexports_and_arrow_fields(self):
+        from project_brain.briefing import query_code_graph, search_code
+
+        # 1) Barrel re-export + 2-hop confidence + alias re-export symbol + class arrow-field + array-body arrow
+        self._put(
+            "web/field/InputField.tsx",
+            "export const InputField = () => {\n"
+            "  return '[[error:invalid-data]]';\n"
+            "};\n"
+            "export default InputField;\n",
+        )
+        self._put(
+            "web/index.ts",
+            "export { default as InputFieldTwo } from './field/InputField';\n"
+            "export { InputField } from './field/InputField';\n",
+        )
+        self._put(
+            "web/consumer.tsx",
+            "import { InputField } from './index';\n"
+            "export class VoiceRecorder {\n"
+            "  private onAudioProcess = (buf: number) => {\n"
+            "    return <InputField />;\n"
+            "  };\n"
+            "}\n"
+            "export const isSupportedImg = (mime: string) => [\n"
+            "  'image/heic',\n"
+            "  'image/jxl',\n"
+            "].includes(mime);\n",
+        )
+
+        # Compound 1-shot code_graph with include_body + include_refs
+        cg = query_code_graph(self.root, "InputField", include_body=True, include_refs=True)
+        self.assertTrue(any(s["name"] == "InputField" and "body" in s for s in cg["symbols"]))
+        self.assertIn("references", cg)
+        # 2-hop barrel import promotes web/consumer.tsx to high confidence!
+        self.assertTrue(
+            any(r["file_path"] == "web/consumer.tsx" and r["confidence"] == "high" for r in cg["references"])
+        )
+
+        # Named alias re-export symbol + class arrow-field method + array-body arrow full span
+        s_batch = find_symbol(
+            self.root,
+            name_paths=["InputFieldTwo", "VoiceRecorder.onAudioProcess", "isSupportedImg"],
+            include_body=True,
+        )
+        self.assertEqual(s_batch["results"][0]["matches"][0]["kind"], "js_reexport")
+        m_arrow = s_batch["results"][1]["matches"][0]
+        self.assertEqual(m_arrow["kind"], "js_method")
+        self.assertIn("<InputField />", m_arrow["body"])
+        m_img = s_batch["results"][2]["matches"][0]
+        self.assertEqual(m_img["kind"], "js_function")
+        self.assertIn("image/jxl", m_img["body"])
+
+        # Low-RAM symbol-aware literal/regex search_code
+        sc = search_code(self.root, "[[error:invalid-data]]")
+        self.assertEqual(sc["count"], 1)
+        self.assertEqual(sc["matches"][0]["file_path"], "web/field/InputField.tsx")
+        self.assertEqual(sc["matches"][0]["caller"], "InputField")
+
+        sc_batch = search_code(self.root, queries=["image/jxl", "invalid-data"], lang="tsx")
+        self.assertEqual(sc_batch["count"], 2)
+        self.assertEqual(sc_batch["results"][0]["matches"][0]["caller"], "isSupportedImg")
+
+        # Verify MCP JSON-RPC end-to-end for brain_search_code + compound brain_code_graph
+        r_sc = handle_message(
+            self.root,
+            {
+                "jsonrpc": "2.0",
+                "id": 70,
+                "method": "tools/call",
+                "params": {"name": "brain_search_code", "arguments": {"query": "image/jxl", "lang": "tsx"}},
+            },
+        )
+        self.assertFalse(r_sc["result"]["isError"])
+        sc_json = json.loads(r_sc["result"]["content"][0]["text"])
+        self.assertEqual(sc_json["matches"][0]["caller"], "isSupportedImg")
+
+        # Batch > 10 name_paths reports truncated_queries explicitly
+        many_q = [f"sym_{i}" for i in range(12)]
+        r_trunc = find_references(self.root, name_paths=many_q)
+        self.assertEqual(r_trunc.get("truncated_queries"), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
