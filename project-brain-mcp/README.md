@@ -23,6 +23,20 @@ When repositories grow past dozens of Markdown files, AI coding agents either:
 
 ---
 
+## Measured Results (v0.2.0)
+
+| Benchmark Scenario (Same Model `gemini-4-neon-high`) | Without Brain | Project Brain v0.2 | Improvement |
+| --- | ---: | ---: | ---: |
+| 3 intra-repo tasks (~2,885 files): wall-clock time | 848.0 s | **338.0 s** | **2.51x faster (-60.1%)** |
+| 3 intra-repo tasks: uncached input / cache-read tokens | 1.64M / 12.05M | **201K / 892K** | **-87.8% / -92.6%** |
+| External zero-config repo (`root="..."`, no config): wall-clock | 274.0 s | **128.0 s** | **2.14x faster (-53.3%)** |
+| External zero-config repo: uncached input / cache-read tokens | 188K / 2.32M | **56K / 274K** | **-70.2% / -88.2%** |
+| Direct warm query latency (`brief` / `overview` / `docs` / `issues`) | 536–1,751 ms (v0.1) | **2.0–13.5 ms** | **129x–320x faster** |
+
+See full per-task tables and methodology in [docs/BENCHMARK.md](docs/BENCHMARK.md).
+
+---
+
 ## Just Ask Your AI Agent (No Manual Setup Required)
 
 If you don't want to configure anything yourself, **copy and paste this prompt to your AI coding agent** (Claude Code, Codex, Antigravity, or Cursor) inside your project:
