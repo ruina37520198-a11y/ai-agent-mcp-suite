@@ -27,7 +27,7 @@ roundtable doctor
 
 ## Documentation
 
-- Project Brain: [`project-brain-mcp/README.md`](./project-brain-mcp/README.md) | [`project-brain-mcp/README.zh-TW.md`](./project-brain-mcp/README.zh-TW.md)
+- Project Brain: [`project-brain-mcp/README.md`](./project-brain-mcp/README.md) | [`project-brain-mcp/README.zh-TW.md`](./project-brain-mcp/README.zh-TW.md) | [`project-brain-mcp/docs/BENCHMARK.md`](./project-brain-mcp/docs/BENCHMARK.md)
 - AI Roundtable: [`ai-roundtable-mcp/README.md`](./ai-roundtable-mcp/README.md) | [`ai-roundtable-mcp/README.zh-TW.md`](./ai-roundtable-mcp/README.zh-TW.md)
 
 ## Running All Tests

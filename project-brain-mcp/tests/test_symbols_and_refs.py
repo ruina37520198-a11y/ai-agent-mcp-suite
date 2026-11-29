@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -13,7 +14,14 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from project_brain import BrainError  # noqa: E402
-from project_brain.briefing import find_references, find_symbol, get_symbols_overview  # noqa: E402
+from project_brain.briefing import (  # noqa: E402
+    find_references,
+    find_symbol,
+    get_edit_brief,
+    get_symbols_overview,
+    query_issues,
+)
+from project_brain.indexer import open_readonly_or_refresh  # noqa: E402
 from project_brain.init_wizard import init_project  # noqa: E402
 from project_brain.mcp_server import handle_message  # noqa: E402
 
@@ -101,6 +109,24 @@ class SymbolsAndRefsTests(unittest.TestCase):
             "}\n",
         )
         self._put(".env", "SECRET_KEY=topsecret\n")
+        self._put(
+            "tests/test_engine_patch.py",
+            "from unittest.mock import patch\n"
+            "from src.engine import Engine\n\n"
+            "def test_mock_reset(monkeypatch):\n"
+            "    eng = Engine()\n"
+            '    with patch.object(eng, "reset", return_value=False):\n'
+            '        fn = getattr(eng, "reset")\n'
+            '        monkeypatch.setattr(eng, "reboot", lambda: True)\n'
+            "        assert fn() is False\n",
+        )
+        self._put(
+            "docs/issues/ISSUES.md",
+            "# Issue Tracker\n\n| ID | Summary | Status | Next | Area |\n"
+            "| --- | --- | --- | --- | --- |\n"
+            "| ISSUE-101 | Engine reset timeout | open | Add timeout | Engine |\n"
+            "| ISSUE-102 | Widget paint flicker | open | Fix repaint | Widget |\n",
+        )
 
     def test_symbols_overview_and_depth(self):
         ov_d2 = get_symbols_overview(self.root, "src/engine.py", depth=2)
@@ -193,6 +219,78 @@ class SymbolsAndRefsTests(unittest.TestCase):
         self.assertLessEqual(len(txt), 260)
         parsed = json.loads(txt)
         self.assertIn("_truncated", parsed)
+
+    def test_dynamic_attr_references_and_compact_overview(self):
+        refs = find_references(self.root, "Engine.reset", definition_file="src/engine.py")
+        dyn = [r for r in refs["references"] if r["ref_kind"] == "dynamic_attr"]
+        self.assertTrue(any(r["file_path"] == "tests/test_engine_patch.py" for r in dyn))
+        self.assertTrue(all(r["confidence"] == "dynamic" for r in dyn))
+
+        ov_compact = get_symbols_overview(self.root, "src/engine.py", depth=2)
+        self.assertNotIn("signature", ov_compact["symbols"][0])
+        self.assertNotIn("doc", ov_compact["symbols"][0])
+
+        ov_full = get_symbols_overview(self.root, "src/engine.py", depth=2, include_signature=True)
+        self.assertIn("signature", ov_full["symbols"][0])
+        self.assertIn("doc", ov_full["symbols"][0])
+
+    def test_batch_find_symbol_multi_keyword_issues_and_brief_symbols(self):
+        batch = find_symbol(self.root, name_paths=["Engine.reset", "Widget.render"], include_body=True)
+        self.assertEqual(batch["count"], 2)
+        self.assertEqual(batch["results"][0]["matches"][0]["qualname"], "Engine.reset")
+        self.assertEqual(batch["results"][1]["matches"][0]["qualname"], "Widget.render")
+
+        issues = query_issues(self.root, keywords=["Engine", "Widget"], status="open")
+        ids = {i["issue_id"] for i in issues["issues"]}
+        self.assertEqual(ids, {"ISSUE-101", "ISSUE-102"})
+
+        brief = get_edit_brief(self.root, ["src/engine.py"], symbols=["Engine.reset"])
+        self.assertIn("symbol_details", brief)
+        self.assertEqual(len(brief["symbol_details"]), 1)
+        sd = brief["symbol_details"][0]
+        self.assertEqual(sd["query"], "Engine.reset")
+        self.assertIn("def reset(self):", sd["definitions"][0]["body"])
+        self.assertTrue(any(r["file_path"] == "tests/test_engine_patch.py" for r in sd["references"]))
+
+        # Verify MCP JSON-RPC end-to-end with new parameters
+        r_brief = handle_message(
+            self.root,
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "brain_edit_brief",
+                    "arguments": {"paths": ["src/engine.py"], "symbols": ["Engine.reset"]},
+                },
+            },
+        )
+        self.assertFalse(r_brief["result"]["isError"])
+        b_json = json.loads(r_brief["result"]["content"][0]["text"])
+        self.assertEqual(b_json["symbol_details"][0]["query"], "Engine.reset")
+
+    def test_ttl_readonly_refresh_detects_target_edit(self):
+        # First call builds index and primes TTL cache
+        res1 = get_symbols_overview(self.root, "src/engine.py", ttl_sec=30.0)
+        self.assertNotIn("extra_top", [s["qualname"] for s in res1["symbols"]])
+
+        # Immediately modify target file within TTL window; check_paths must trigger refresh
+        p = self.root / "src/engine.py"
+        text = p.read_text(encoding="utf-8") + "\ndef extra_top():\n    return 42\n"
+        p.write_text(text, encoding="utf-8")
+        st = p.stat()
+        os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
+
+        res2 = get_symbols_overview(self.root, "src/engine.py", ttl_sec=30.0)
+        self.assertIn("extra_top", [s["qualname"] for s in res2["symbols"]])
+
+        # Read-only connection opens cleanly on unchanged target within TTL
+        _, _, conn = open_readonly_or_refresh(self.root, ttl_sec=30.0, check_paths=["src/engine.py"])
+        try:
+            cnt = conn.execute("SELECT COUNT(*) FROM symbols").fetchone()[0]
+            self.assertGreater(cnt, 0)
+        finally:
+            conn.close()
 
 
 if __name__ == "__main__":

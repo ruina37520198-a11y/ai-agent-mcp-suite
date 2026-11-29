@@ -219,6 +219,79 @@ class InitAndMcpTests(unittest.TestCase):
         self.assertIn("_truncated", parsed)
         self.assertEqual(parsed["_truncated"]["reason"], "max_response_chars")
 
+    def test_uninitialized_external_repo_uses_user_cache_without_dirtying_repo(self):
+        from project_brain.config import resolve_db_path
+        from project_brain.mcp_server import handle_message
+
+        default_repo = self.root / "default_repo"
+        ext_repo = self.root / "external_uninitialized"
+        cache_dir = self.root / "custom_cache"
+        custom_default_db = self.root / "explicit_default.db"
+        (default_repo / "docs").mkdir(parents=True)
+        (ext_repo / "src").mkdir(parents=True)
+        (ext_repo / "README.md").write_text("# External Repo\n\nEXTERNAL_CACHE_MARKER\n", encoding="utf-8")
+        (ext_repo / "src/worker.py").write_text(
+            "def run_job(x):\n    return x + 1\n",
+            encoding="utf-8",
+        )
+        init_project(default_repo, preset="default")
+
+        old_cache_env = os.environ.get("PROJECT_BRAIN_CACHE_DIR")
+        os.environ["PROJECT_BRAIN_CACHE_DIR"] = str(cache_dir)
+        try:
+            # 1) Uninitialized external repo resolves into user cache, NOT ext_repo/.project-brain
+            ext_db = resolve_db_path(ext_repo)
+            self.assertTrue(ext_db.is_relative_to(cache_dir.resolve()))
+            self.assertFalse((ext_repo / ".project-brain").exists())
+
+            # 2) Querying external repo via MCP root="..." succeeds and leaves ext_repo clean
+            resp = handle_message(
+                default_repo,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 8,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "brain_edit_brief",
+                        "arguments": {
+                            "paths": ["src/worker.py"],
+                            "symbols": ["run_job"],
+                            "root": str(ext_repo),
+                        },
+                    },
+                },
+                db_path=custom_default_db,
+            )
+            self.assertFalse(resp["result"]["isError"])
+            brief = json.loads(resp["result"]["content"][0]["text"])
+            self.assertEqual(brief["symbol_details"][0]["query"], "run_job")
+            self.assertIn("return x + 1", brief["symbol_details"][0]["definitions"][0]["body"])
+            self.assertFalse((ext_repo / ".project-brain").exists())
+            self.assertTrue(ext_db.is_file())
+
+            # 3) Echoing default_repo in root="..." preserves explicit default_db
+            r_echo = handle_message(
+                default_repo,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 9,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "brain_reindex",
+                        "arguments": {"root": str(default_repo)},
+                    },
+                },
+                db_path=custom_default_db,
+            )
+            self.assertFalse(r_echo["result"]["isError"])
+            reidx = json.loads(r_echo["result"]["content"][0]["text"])
+            self.assertEqual(Path(reidx["db_path"]).resolve(), custom_default_db.resolve())
+        finally:
+            if old_cache_env is None:
+                os.environ.pop("PROJECT_BRAIN_CACHE_DIR", None)
+            else:
+                os.environ["PROJECT_BRAIN_CACHE_DIR"] = old_cache_env
+
 
 if __name__ == "__main__":
     unittest.main()

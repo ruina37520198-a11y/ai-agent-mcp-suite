@@ -143,21 +143,30 @@ class McpAndInstallerTests(unittest.TestCase):
         )
 
         paths = get_room_paths(self.rt_home, "default")
+        has_tomllib = installer.tomllib is not None
+        target_platforms = ["all"] if has_tomllib else ["antigravity", "claude", "hermes"]
+        expected_keys = {"antigravity", "claude", "codex", "hermes"} if has_tomllib else {"antigravity", "claude", "hermes"}
 
         before_claude = claude_json.read_text(encoding="utf-8")
-        installer.install_platforms(paths, platforms=["all"], dry_run=True, user_home=self.fake_user_home)
+        before_codex = codex_toml.read_text(encoding="utf-8")
+        installer.install_platforms(paths, platforms=target_platforms, dry_run=True, user_home=self.fake_user_home)
         self.assertEqual(claude_json.read_text(encoding="utf-8"), before_claude)
 
-        rep = installer.install_platforms(paths, platforms=["all"], dry_run=False, user_home=self.fake_user_home)
-        self.assertEqual(set(rep["installed"].keys()), {"antigravity", "claude", "codex", "hermes"})
+        rep = installer.install_platforms(paths, platforms=target_platforms, dry_run=False, user_home=self.fake_user_home)
+        self.assertEqual(set(rep["installed"].keys()), expected_keys)
 
         c_data = json.loads(claude_json.read_text(encoding="utf-8"))
         self.assertIn("keep-me", c_data["mcpServers"])
         self.assertIn("ai-roundtable", c_data["mcpServers"])
 
-        cx_text = codex_toml.read_text(encoding="utf-8")
-        self.assertIn("[mcp_servers.other_tool]", cx_text)
-        self.assertIn("[mcp_servers.ai_roundtable]", cx_text)
+        if has_tomllib:
+            cx_text = codex_toml.read_text(encoding="utf-8")
+            self.assertIn("[mcp_servers.other_tool]", cx_text)
+            self.assertIn("[mcp_servers.ai_roundtable]", cx_text)
+        else:
+            with self.assertRaises(RoundtableError):
+                installer.install_platforms(paths, platforms=["codex"], dry_run=False, user_home=self.fake_user_home)
+            self.assertEqual(codex_toml.read_text(encoding="utf-8"), before_codex)
 
         h_text = hermes_cfg.read_text(encoding="utf-8")
         self.assertIn("existing_srv:", h_text)
@@ -166,13 +175,14 @@ class McpAndInstallerTests(unittest.TestCase):
         self.assertTrue((hermes_home / "skills/roundtable/SKILL.md").is_file())
         self.assertTrue((hermes_home / "profiles/gemini/skills/roundtable/SKILL.md").is_file())
 
-        installer.uninstall_platforms(platforms=["all"], dry_run=False, user_home=self.fake_user_home)
+        installer.uninstall_platforms(platforms=target_platforms, dry_run=False, user_home=self.fake_user_home)
         self.assertFalse((self.fake_user_home / ".gemini/config/plugins/ai-roundtable").exists())
         c_after = json.loads(claude_json.read_text(encoding="utf-8"))
         self.assertIn("keep-me", c_after["mcpServers"])
         self.assertNotIn("ai-roundtable", c_after["mcpServers"])
-        self.assertIn("[mcp_servers.other_tool]", codex_toml.read_text(encoding="utf-8"))
-        self.assertNotIn("[mcp_servers.ai_roundtable]", codex_toml.read_text(encoding="utf-8"))
+        if has_tomllib:
+            self.assertIn("[mcp_servers.other_tool]", codex_toml.read_text(encoding="utf-8"))
+            self.assertNotIn("[mcp_servers.ai_roundtable]", codex_toml.read_text(encoding="utf-8"))
         h_after = hermes_cfg.read_text(encoding="utf-8")
         self.assertIn("existing_srv:", h_after)
         self.assertNotIn("ai-roundtable:", h_after)

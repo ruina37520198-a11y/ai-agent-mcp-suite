@@ -15,10 +15,11 @@ When repositories grow past dozens of Markdown files, AI coding agents either:
 2. Skip docs altogether and violate hidden architectural contracts or break cross-language callers.
 
 **Project Brain fixes both:**
-- **`brain_edit_brief`**: Pass the files you plan to edit and get back *only* matching contract rules, cross-language dependencies (`Python <-> JS/TS API`, C#, Go, Rust), covering tests, open issues, and active agent claims.
-- **`brain_symbols_overview` / `brain_find_symbol` / `brain_find_references`**: Zero-LSP semantic code navigation—inspect class/method outlines, read just a target symbol's body on demand, and trace caller-qualified references ranked by import-graph confidence.
-- **`brain_search_docs`**: Tiered SQLite FTS5 (`trigram` + `unicode61`) keeps `AGENTS.md`, active docs, skills, and READMEs front-and-center (`scope="active"`), while isolating `docs/archive/`, `docs/logs/`, `docs/plans/`, untrusted dot-dirs, and symlinks unless explicitly queried.
+- **`brain_edit_brief`**: Pass the files you plan to edit (and optional `symbols=["MyClass.run"]`) and get back *only* matching contract rules, cross-language dependencies (`Python <-> JS/TS API`, C#, Go, Rust), covering tests, open issues, target symbol bodies, ranked cross-file callers, and active agent claims in **one call**.
+- **`brain_symbols_overview` / `brain_find_symbol` / `brain_find_references`**: Zero-LSP semantic code navigation—compact outlines (`include_signature=False` by default), batch symbol body lookup (`name_paths=[...]`), and caller-qualified references ranked by import-graph confidence (including dynamic string refs like `patch.object`, `monkeypatch.setattr`, and `getattr`).
+- **`brain_search_docs` & `brain_issues`**: Tiered SQLite FTS5 (`trigram` + `unicode61`) keeps `AGENTS.md`, active docs, skills, and READMEs front-and-center (`scope="active"`), while isolating `docs/archive/`, `docs/logs/`, `docs/plans/`, untrusted dot-dirs, and symlinks unless explicitly queried. `brain_issues` supports multi-keyword OR search via `keywords=[...]` in one call.
 - **`brain_guard`**: Reads **actual Git staged blobs** (`git diff -z` + `git show :<path>`), catching leaked API keys, hardcoded personal paths, forbidden files, config errors, and your custom regex rules before `git commit`.
+- **Sub-10ms warm queries**: Read-only SQLite URI mode with per-server refresh TTL (`PROJECT_BRAIN_REFRESH_TTL`, default `3.0`s) plus `O(k)` target-file mtime verification avoids re-walking the entire repository on back-to-back MCP calls while staying fresh on edited files.
 
 ---
 
@@ -131,7 +132,9 @@ Whenever you modify `.project-brain.json`, validate anytime with `project-brain 
 ## Multi-Platform Setup & Plugins
 
 - **CLI auto-setup**: `project-brain init --clients claude codex cursor agy windsurf`
-- **Multi-project Antigravity / Global MCP**: every MCP tool accepts an optional `root` argument (`brain_edit_brief(..., root="/path/to/repo")`), so one global server seamlessly inspects any workspace's own `.project-brain.json` and docs.
+- **Multi-project Antigravity / Global MCP**: every MCP tool accepts an optional `root` argument (`brain_edit_brief(..., root="/path/to/repo")`), so one global server seamlessly inspects any workspace's own `.project-brain.json` and docs. Uninitialized external repositories (without `.project-brain.json`) automatically store their index in `~/.cache/project-brain/repos/` (override via `PROJECT_BRAIN_CACHE_DIR`), leaving external repos completely clean (`git status` untouched).
+- **Subagents & MCP Visibility (Important for Antigravity)**: built-in read-only `research` subagents run in an isolated sandbox **without** local MCP servers, so they fall back to brute-force file reading. To let subagents actually use `project-brain` MCP, spawn `TypeName="self"`, `/swarm` workers, or define a dedicated read-only subagent with `EnableMCPTools=True` (`EnableWriteTools=False`).
+- **Benchmarks & Real-World Evaluation**: see [docs/BENCHMARK.md](docs/BENCHMARK.md) (129x–320x faster warm queries, 2.5x faster end-to-end agent tasks, 70%–92% token savings across both initialized and zero-config external repos).
 - **Antigravity Plugin Bundle**: see [plugins/antigravity/project-brain/README.md](plugins/antigravity/project-brain/README.md)
 - **Claude Code Plugin Bundle**: see [plugins/claude-code/project-brain/README.md](plugins/claude-code/project-brain/README.md)
 

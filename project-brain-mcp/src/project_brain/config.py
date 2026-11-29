@@ -5,6 +5,7 @@ import copy
 from functools import lru_cache
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 from typing import Any
@@ -29,11 +30,31 @@ def resolve_root(root: Path | str | None = None) -> Path:
     return (Path(root) if root else Path.cwd()).resolve()
 
 
+def _external_cache_db_path(root: Path) -> Path:
+    env_dir = os.environ.get("PROJECT_BRAIN_CACHE_DIR", "").strip()
+    if env_dir:
+        base = Path(env_dir).expanduser().resolve()
+    else:
+        base = (Path.home() / ".cache" / "project-brain" / "repos").resolve()
+    raw_name = root.name or "repo"
+    safe_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_name).strip("._-")[:40] or "repo"
+    digest = hashlib.sha256(str(root.resolve()).casefold().encode("utf-8")).hexdigest()[:12]
+    return (base / f"{safe_slug}-{digest}" / "brain.db").resolve()
+
+
 def resolve_db_path(root: Path, db_path: Path | str | None = None) -> Path:
-    if db_path is None:
-        return (root / DEFAULT_DB_REL).resolve()
-    p = Path(db_path)
-    return p.resolve() if p.is_absolute() else (root / p).resolve()
+    root_r = root.resolve()
+    if db_path is not None:
+        p = Path(db_path)
+        return p.resolve() if p.is_absolute() else (root_r / p).resolve()
+    is_initialized = (
+        (root_r / DEFAULT_CONFIG_NAME).is_file()
+        or (root_r / LOCAL_CONFIG_NAME).is_file()
+        or (root_r / DEFAULT_DB_REL).is_file()
+    )
+    if is_initialized:
+        return (root_r / DEFAULT_DB_REL).resolve()
+    return _external_cache_db_path(root_r)
 
 
 @lru_cache(maxsize=512)

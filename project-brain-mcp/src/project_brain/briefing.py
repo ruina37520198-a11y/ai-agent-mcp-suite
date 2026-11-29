@@ -139,10 +139,14 @@ def get_edit_brief(
     max_symbols: int = 15,
     max_edges: int = 15,
     include_roster: bool = False,
+    symbols: list[str] | None = None,
+    symbol_max_body_lines: int = 80,
+    max_symbol_refs: int = 15,
+    ttl_sec: float = 0.0,
     db_path: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Return matched contracts, cross-language code impact, covering tests, open issues, and claims."""
-    root_p, cfg, conn = open_readonly_or_refresh(root, db_path)
+    """Return matched contracts, cross-language code impact, covering tests, open issues, optional symbol bundles, and claims."""
+    root_p, cfg, conn = open_readonly_or_refresh(root, db_path, ttl_sec=ttl_sec, check_paths=paths)
     try:
         targets = _normalize_targets(root_p, cfg, paths)
         contracts = cfg.get("contracts", {})
@@ -350,8 +354,41 @@ def get_edit_brief(
                     if len(related_issues) >= 5:
                         break
 
+        # Optional one-shot symbol bundles (definition + body slice + ranked cross-file callers)
+        symbol_details: list[dict[str, Any]] = []
+        req_syms = [str(s).strip() for s in (symbols or []) if str(s).strip()]
+        if req_syms:
+            scope_rel = targets[0] if len(targets) == 1 else ""
+            for sp in req_syms[:5]:
+                sym_res = _find_symbol_in_conn(
+                    root_p,
+                    cfg,
+                    conn,
+                    sp,
+                    relative_path=scope_rel,
+                    include_body=True,
+                    max_body_lines=symbol_max_body_lines,
+                    limit=3,
+                )
+                def_file = sym_res["matches"][0]["file_path"] if sym_res["matches"] else scope_rel
+                ref_res = _find_references_in_conn(
+                    root_p,
+                    cfg,
+                    conn,
+                    sp,
+                    definition_file=def_file,
+                    include_snippets=True,
+                    limit=max_symbol_refs,
+                )
+                symbol_details.append({
+                    "query": sp,
+                    "definitions": sym_res["matches"],
+                    "total_references": ref_res["total_matches"],
+                    "references": ref_res["references"],
+                })
+
         coord = get_coordination_status(root_p, targets, include_external_members=include_roster)
-        return {
+        out: dict[str, Any] = {
             "targets": targets,
             "matched_contracts": matched_contracts,
             "protected_notices": protected_notices,
@@ -362,6 +399,9 @@ def get_edit_brief(
             "related_open_issues": related_issues,
             "coordination": coord,
         }
+        if symbol_details:
+            out["symbol_details"] = symbol_details
+        return out
     finally:
         conn.close()
 
@@ -372,13 +412,14 @@ def query_code_graph(
     *,
     kind: str = "auto",
     limit: int = 15,
+    ttl_sec: float = 0.0,
     db_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Query symbols, reverse dependents, tests, or API route links in the code graph."""
     q = query.strip()
     if not q:
         raise BrainError("query must not be empty")
-    _, _, conn = open_readonly_or_refresh(root, db_path)
+    _, _, conn = open_readonly_or_refresh(root, db_path, ttl_sec=ttl_sec)
     try:
         like_q = f"%{q}%"
         bucket_limit = max(5, min(limit, 10)) if kind == "auto" else limit
@@ -432,13 +473,14 @@ def search_docs(
     scope: str = "active",
     limit: int = 8,
     excerpt_chars: int = 320,
+    ttl_sec: float = 0.0,
     db_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Tiered CJK + multi-language FTS5 search over project documentation."""
     q = query.strip()
     if not q:
         raise BrainError("query must not be empty")
-    _, cfg, conn = open_readonly_or_refresh(root, db_path)
+    _, cfg, conn = open_readonly_or_refresh(root, db_path, ttl_sec=ttl_sec)
     try:
         active_tiers = tuple(cfg.get("docs", {}).get("active_tiers", []))
         if scope == "active":
@@ -520,26 +562,34 @@ def query_issues(
     root: Path | str | None,
     *,
     query: str = "",
+    keywords: list[str] | None = None,
     status: str = "open",
     limit: int = 15,
     include_detail: bool = False,
+    ttl_sec: float = 0.0,
     db_path: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Query structured issues parsed from configured issue trackers."""
-    _, cfg, conn = open_readonly_or_refresh(root, db_path)
+    """Query structured issues parsed from configured issue trackers. Supports single query or OR keywords list."""
+    _, cfg, conn = open_readonly_or_refresh(root, db_path, ttl_sec=ttl_sec)
     try:
         closed_statuses = [str(s) for s in cfg.get("issues", {}).get("closed_statuses", [])]
         q_clean = query.strip()
-        want_detail = bool(include_detail) or bool(re.fullmatch(r"[A-Za-z]+-\d+", q_clean))
+        kw_list = [str(k).strip() for k in (keywords or []) if str(k).strip()]
+        if q_clean and q_clean not in kw_list:
+            kw_list.insert(0, q_clean)
+        want_detail = bool(include_detail) or (len(kw_list) == 1 and bool(re.fullmatch(r"[A-Za-z]+-\d+", kw_list[0])))
         clauses: list[str] = []
         params: list[Any] = []
         if status not in ("open", "all"):
             clauses.append("status LIKE ?")
             params.append(f"%{status}%")
-        if q_clean:
-            lq = f"%{q_clean}%"
-            clauses.append("(issue_id LIKE ? OR title LIKE ? OR category LIKE ? OR next_step LIKE ? OR body LIKE ?)")
-            params.extend([lq, lq, lq, lq, lq])
+        if kw_list:
+            or_parts: list[str] = []
+            for kw in kw_list[:12]:
+                lq = f"%{kw}%"
+                or_parts.append("(issue_id LIKE ? OR title LIKE ? OR category LIKE ? OR next_step LIKE ? OR body LIKE ?)")
+                params.extend([lq, lq, lq, lq, lq])
+            clauses.append("(" + " OR ".join(or_parts) + ")")
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         detail_col = "substr(body, 1, 500) AS detail, " if want_detail else ""
         rows = conn.execute(
@@ -602,10 +652,12 @@ def get_symbols_overview(
     *,
     depth: int = 2,
     limit: int = 80,
+    include_signature: bool = False,
+    ttl_sec: float = 0.0,
     db_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """List structured class/function/method outline for a file or folder without reading full source."""
-    root_p, cfg, conn = open_readonly_or_refresh(root, db_path)
+    root_p, cfg, conn = open_readonly_or_refresh(root, db_path, ttl_sec=ttl_sec, check_paths=[path])
     try:
         rel = _normalize_targets(root_p, cfg, [path])[0]
         rows = conn.execute(
@@ -618,18 +670,23 @@ def get_symbols_overview(
             if depth > 1 or r["kind"] not in ("method", "cs_method", "js_method")
         ]
         cap = max(1, int(limit))
+        sliced = filtered[:cap]
+        multi_file = len({r["file_path"] for r in sliced}) > 1
         items: list[dict[str, Any]] = []
-        for r in filtered[:cap]:
+        for r in sliced:
             entry: dict[str, Any] = {
                 "qualname": r["qualname"],
-                "name": r["name"],
                 "kind": r["kind"],
-                "file_path": r["file_path"],
                 "lines": f"{r['lineno']}-{r['end_lineno']}",
-                "signature": r["signature"],
             }
-            if r["doc_summary"]:
-                entry["doc"] = r["doc_summary"]
+            if multi_file:
+                entry["file_path"] = r["file_path"]
+            if include_signature:
+                entry["name"] = r["name"]
+                entry["file_path"] = r["file_path"]
+                entry["signature"] = r["signature"]
+                if r["doc_summary"]:
+                    entry["doc"] = r["doc_summary"]
             items.append(entry)
         return {
             "path": rel,
@@ -642,8 +699,10 @@ def get_symbols_overview(
         conn.close()
 
 
-def find_symbol(
-    root: Path | str | None,
+def _find_symbol_in_conn(
+    root_p: Path,
+    cfg: dict[str, Any],
+    conn: sqlite3.Connection,
     name_path: str,
     *,
     relative_path: str = "",
@@ -652,102 +711,285 @@ def find_symbol(
     substring_matching: bool = False,
     max_body_lines: int = 120,
     limit: int = 10,
-    db_path: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Locate symbol definitions by name or Class.method / Class/method path and optionally read body slices."""
     norm = name_path.strip().replace("/", ".")
     if not norm:
         raise BrainError("name_path must not be empty")
-    root_p, cfg, conn = open_readonly_or_refresh(root, db_path)
-    try:
-        clauses: list[str] = []
-        params: list[Any] = []
-        rel_scope = ""
-        if relative_path.strip():
-            rel_scope = _normalize_targets(root_p, cfg, [relative_path])[0]
-            clauses.append("(file_path=? OR file_path LIKE ?)")
-            params.extend([rel_scope, f"{rel_scope}/%"])
-        if kind.strip():
-            clauses.append("kind=?")
-            params.append(kind.strip())
+    clauses: list[str] = []
+    params: list[Any] = []
+    if relative_path.strip():
+        rel_scope = _normalize_targets(root_p, cfg, [relative_path])[0]
+        clauses.append("(file_path=? OR file_path LIKE ?)")
+        params.extend([rel_scope, f"{rel_scope}/%"])
+    if kind.strip():
+        clauses.append("kind=?")
+        params.append(kind.strip())
 
-        base_where = (" AND ".join(clauses)) if clauses else "1=1"
-        sql_exact = (
+    base_where = (" AND ".join(clauses)) if clauses else "1=1"
+    sql_exact = (
+        "SELECT file_path, name, qualname, kind, lineno, end_lineno, signature, doc_summary "
+        f"FROM symbols WHERE {base_where} AND (qualname=? OR qualname LIKE ? OR name=? OR LOWER(qualname)=LOWER(?)) "
+        "ORDER BY file_path, lineno LIMIT 200"
+    )
+    rows = conn.execute(sql_exact, [*params, norm, f"%.{norm}", norm, norm]).fetchall()
+    match_mode = "exact"
+    if (not rows) or substring_matching:
+        like_q = f"%{norm}%"
+        sql_sub = (
             "SELECT file_path, name, qualname, kind, lineno, end_lineno, signature, doc_summary "
-            f"FROM symbols WHERE {base_where} AND (qualname=? OR qualname LIKE ? OR name=? OR LOWER(qualname)=LOWER(?)) "
+            f"FROM symbols WHERE {base_where} AND (qualname LIKE ? OR name LIKE ?) "
             "ORDER BY file_path, lineno LIMIT 200"
         )
-        rows = conn.execute(sql_exact, [*params, norm, f"%.{norm}", norm, norm]).fetchall()
-        match_mode = "exact"
-        if (not rows) or substring_matching:
-            like_q = f"%{norm}%"
-            sql_sub = (
-                "SELECT file_path, name, qualname, kind, lineno, end_lineno, signature, doc_summary "
-                f"FROM symbols WHERE {base_where} AND (qualname LIKE ? OR name LIKE ?) "
-                "ORDER BY file_path, lineno LIMIT 200"
+        sub_rows = conn.execute(sql_sub, [*params, like_q, like_q]).fetchall()
+        if not rows:
+            rows = sub_rows
+            match_mode = "substring" if substring_matching else "substring_fallback"
+        else:
+            seen_k = {(r["file_path"], r["qualname"], r["lineno"]) for r in rows}
+            rows = list(rows) + [r for r in sub_rows if (r["file_path"], r["qualname"], r["lineno"]) not in seen_k]
+
+    def _score_row(r: sqlite3.Row) -> tuple[int, str, int]:
+        qn = r["qualname"]
+        nm = r["name"]
+        if qn == norm:
+            rank = 0
+        elif qn.casefold() == norm.casefold():
+            rank = 1
+        elif qn.endswith(f".{norm}"):
+            rank = 2
+        elif nm == norm:
+            rank = 3
+        else:
+            rank = 4
+        return (rank, r["file_path"], int(r["lineno"]))
+
+    ranked = sorted(rows, key=_score_row)
+    cap = max(1, int(limit))
+    matches: list[dict[str, Any]] = []
+    for r in ranked[:cap]:
+        item: dict[str, Any] = {
+            "file_path": r["file_path"],
+            "name": r["name"],
+            "qualname": r["qualname"],
+            "kind": r["kind"],
+            "lineno": int(r["lineno"]),
+            "end_lineno": int(r["end_lineno"]),
+            "signature": r["signature"],
+        }
+        if r["doc_summary"]:
+            item["doc"] = r["doc_summary"]
+        if include_body:
+            body, b_trunc = _read_safe_lines(
+                root_p,
+                cfg,
+                r["file_path"],
+                int(r["lineno"]),
+                int(r["end_lineno"]),
+                max_lines=max_body_lines,
             )
-            sub_rows = conn.execute(sql_sub, [*params, like_q, like_q]).fetchall()
-            if not rows:
-                rows = sub_rows
-                match_mode = "substring" if substring_matching else "substring_fallback"
-            else:
-                seen_k = {(r["file_path"], r["qualname"], r["lineno"]) for r in rows}
-                rows = list(rows) + [r for r in sub_rows if (r["file_path"], r["qualname"], r["lineno"]) not in seen_k]
+            item["body"] = body
+            if b_trunc:
+                item["body_truncated"] = True
+        matches.append(item)
 
-        def _score_row(r: sqlite3.Row) -> tuple[int, str, int]:
-            qn = r["qualname"]
-            nm = r["name"]
-            if qn == norm:
-                rank = 0
-            elif qn.casefold() == norm.casefold():
-                rank = 1
-            elif qn.endswith(f".{norm}"):
-                rank = 2
-            elif nm == norm:
-                rank = 3
-            else:
-                rank = 4
-            return (rank, r["file_path"], int(r["lineno"]))
+    return {
+        "query": name_path,
+        "normalized_query": norm,
+        "match_mode": match_mode,
+        "total": len(ranked),
+        "count": len(matches),
+        "matches": matches,
+    }
 
-        ranked = sorted(rows, key=_score_row)
-        cap = max(1, int(limit))
-        matches: list[dict[str, Any]] = []
-        for r in ranked[:cap]:
-            item: dict[str, Any] = {
-                "file_path": r["file_path"],
-                "name": r["name"],
-                "qualname": r["qualname"],
-                "kind": r["kind"],
-                "lineno": int(r["lineno"]),
-                "end_lineno": int(r["end_lineno"]),
-                "signature": r["signature"],
-            }
-            if r["doc_summary"]:
-                item["doc"] = r["doc_summary"]
-            if include_body:
-                body, b_trunc = _read_safe_lines(
-                    root_p,
-                    cfg,
-                    r["file_path"],
-                    int(r["lineno"]),
-                    int(r["end_lineno"]),
-                    max_lines=max_body_lines,
-                )
-                item["body"] = body
-                if b_trunc:
-                    item["body_truncated"] = True
-            matches.append(item)
 
+def find_symbol(
+    root: Path | str | None,
+    name_path: str = "",
+    *,
+    name_paths: list[str] | None = None,
+    relative_path: str = "",
+    kind: str = "",
+    include_body: bool = False,
+    substring_matching: bool = False,
+    max_body_lines: int = 120,
+    limit: int = 10,
+    ttl_sec: float = 0.0,
+    db_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Locate one or multiple symbol definitions in a single call and optionally read body slices."""
+    batch = [str(n).strip() for n in (name_paths or []) if str(n).strip()]
+    if name_path.strip() and name_path.strip() not in batch:
+        batch.insert(0, name_path.strip())
+    if not batch:
+        raise BrainError("name_path or name_paths must not be empty")
+
+    chk = [relative_path] if relative_path.strip() else None
+    root_p, cfg, conn = open_readonly_or_refresh(root, db_path, ttl_sec=ttl_sec, check_paths=chk)
+    try:
+        if len(batch) == 1 and not name_paths:
+            return _find_symbol_in_conn(
+                root_p,
+                cfg,
+                conn,
+                batch[0],
+                relative_path=relative_path,
+                kind=kind,
+                include_body=include_body,
+                substring_matching=substring_matching,
+                max_body_lines=max_body_lines,
+                limit=limit,
+            )
+        results: list[dict[str, Any]] = []
+        total_matches = 0
+        for q in batch[:12]:
+            res = _find_symbol_in_conn(
+                root_p,
+                cfg,
+                conn,
+                q,
+                relative_path=relative_path,
+                kind=kind,
+                include_body=include_body,
+                substring_matching=substring_matching,
+                max_body_lines=max_body_lines,
+                limit=limit,
+            )
+            results.append(res)
+            total_matches += int(res["count"])
         return {
-            "query": name_path,
-            "normalized_query": norm,
-            "match_mode": match_mode,
-            "total": len(ranked),
-            "count": len(matches),
-            "matches": matches,
+            "queries": batch[:12],
+            "count": total_matches,
+            "results": results,
         }
     finally:
         conn.close()
+
+
+def _find_references_in_conn(
+    root_p: Path,
+    cfg: dict[str, Any],
+    conn: sqlite3.Connection,
+    name_path: str,
+    *,
+    definition_file: str = "",
+    relative_path: str = "",
+    include_snippets: bool = True,
+    limit: int = 20,
+) -> dict[str, Any]:
+    norm = name_path.strip().replace("/", ".")
+    if not norm:
+        raise BrainError("name_path must not be empty")
+    leaf = norm.rsplit(".", 1)[-1]
+    owner_hint = norm.rsplit(".", 1)[0] if "." in norm else ""
+
+    def_clauses = ["(qualname=? OR qualname LIKE ? OR name=?)"]
+    def_params: list[Any] = [norm, f"%.{norm}", leaf]
+    if definition_file.strip():
+        def_rel = _normalize_targets(root_p, cfg, [definition_file])[0]
+        def_clauses.append("(file_path=? OR file_path LIKE ?)")
+        def_params.extend([def_rel, f"{def_rel}/%"])
+
+    def_rows = conn.execute(
+        "SELECT file_path, name, qualname, kind, lineno FROM symbols "
+        f"WHERE {' AND '.join(def_clauses)} ORDER BY file_path, lineno LIMIT 20",
+        def_params,
+    ).fetchall()
+    if owner_hint:
+        exact_defs = [
+            d for d in def_rows
+            if d["qualname"] == norm or d["qualname"].endswith(f".{norm}")
+        ]
+        if exact_defs:
+            def_rows = exact_defs
+
+    def_files = {d["file_path"] for d in def_rows}
+    def_quals = {d["qualname"] for d in def_rows}
+    def_sites = {(d["file_path"], int(d["lineno"])) for d in def_rows}
+
+    importing_files: set[str] = set()
+    if def_files:
+        marks = ",".join("?" for _ in def_files)
+        for er in conn.execute(
+            f"SELECT DISTINCT src_file FROM edges WHERE dst_target IN ({marks})",
+            tuple(sorted(def_files)),
+        ).fetchall():
+            importing_files.add(er["src_file"])
+
+    ref_clauses = ["target_name=?"]
+    ref_params: list[Any] = [leaf]
+    if relative_path.strip():
+        rel_scope = _normalize_targets(root_p, cfg, [relative_path])[0]
+        ref_clauses.append("(src_file=? OR src_file LIKE ?)")
+        ref_params.extend([rel_scope, f"{rel_scope}/%"])
+
+    ref_rows = conn.execute(
+        "SELECT src_file, caller_qualname, target_name, target_qual, ref_kind, lineno "
+        f"FROM symbol_refs WHERE {' AND '.join(ref_clauses)} ORDER BY src_file, lineno LIMIT 400",
+        ref_params,
+    ).fetchall()
+
+    scored: list[tuple[int, str, int, dict[str, Any]]] = []
+    for r in ref_rows:
+        sf = r["src_file"]
+        ln = int(r["lineno"])
+        if (sf, ln) in def_sites:
+            continue
+        tq = r["target_qual"]
+        rk = r["ref_kind"]
+        owner_match = (tq == norm) or any(tq == dq or dq.endswith(f".{tq}") for dq in def_quals)
+        tq_prefix = tq.split(".", 1)[0] if "." in tq else ""
+        explicit_other_owner = False
+        if owner_hint and "." in tq and tq != norm and not tq.endswith(f".{norm}"):
+            if rk == "method_call" or (tq_prefix and tq_prefix[0].isupper() and tq_prefix != owner_hint):
+                explicit_other_owner = True
+        if rk == "dynamic_attr":
+            if (sf in def_files or sf in importing_files or owner_match) and not explicit_other_owner:
+                conf, c_rank = "dynamic", 1
+            else:
+                conf, c_rank = "dynamic", 3
+        elif owner_match and not explicit_other_owner:
+            conf, c_rank = "high", 0
+        elif (sf in def_files or sf in importing_files) and not explicit_other_owner:
+            conf, c_rank = "high", 1
+        elif rk in ("import_ref", "inherit", "decorator") and not explicit_other_owner:
+            conf, c_rank = "medium", 2
+        elif explicit_other_owner:
+            conf, c_rank = "other_owner", 4
+        else:
+            conf, c_rank = "name_match", 3
+
+        entry: dict[str, Any] = {
+            "file_path": sf,
+            "lineno": ln,
+            "caller": r["caller_qualname"],
+            "target_qual": tq,
+            "ref_kind": rk,
+            "confidence": conf,
+        }
+        scored.append((c_rank, sf, ln, entry))
+
+    scored.sort(key=lambda x: (x[0], x[1], x[2]))
+    cap = max(1, int(limit))
+    refs_out: list[dict[str, Any]] = []
+    for _, _, _, entry in scored[:cap]:
+        if include_snippets:
+            snip, _ = _read_safe_lines(root_p, cfg, entry["file_path"], entry["lineno"], entry["lineno"], max_lines=1)
+            if snip:
+                s_clean = snip.strip()
+                entry["snippet"] = s_clean[:157] + "..." if len(s_clean) > 160 else s_clean
+        refs_out.append(entry)
+
+    defs_compact = [
+        {"file_path": d["file_path"], "qualname": d["qualname"], "kind": d["kind"], "lineno": int(d["lineno"])}
+        for d in def_rows[:5]
+    ]
+    return {
+        "query": name_path,
+        "definitions": defs_compact,
+        "total_matches": len(scored),
+        "count": len(refs_out),
+        "references": refs_out,
+    }
 
 
 def find_references(
@@ -758,120 +1000,22 @@ def find_references(
     relative_path: str = "",
     include_snippets: bool = True,
     limit: int = 20,
+    ttl_sec: float = 0.0,
     db_path: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Find caller-qualified references to a symbol, ranked by qualifier & import-graph confidence."""
-    norm = name_path.strip().replace("/", ".")
-    if not norm:
-        raise BrainError("name_path must not be empty")
-    leaf = norm.rsplit(".", 1)[-1]
-    owner_hint = norm.rsplit(".", 1)[0] if "." in norm else ""
-
-    root_p, cfg, conn = open_readonly_or_refresh(root, db_path)
+    """Find caller-qualified references to a symbol, including dynamic patch.object/getattr string refs."""
+    chk = [p for p in (definition_file, relative_path) if p.strip()] or None
+    root_p, cfg, conn = open_readonly_or_refresh(root, db_path, ttl_sec=ttl_sec, check_paths=chk)
     try:
-        def_clauses = ["(qualname=? OR qualname LIKE ? OR name=?)"]
-        def_params: list[Any] = [norm, f"%.{norm}", leaf]
-        if definition_file.strip():
-            def_rel = _normalize_targets(root_p, cfg, [definition_file])[0]
-            def_clauses.append("(file_path=? OR file_path LIKE ?)")
-            def_params.extend([def_rel, f"{def_rel}/%"])
-
-        def_rows = conn.execute(
-            "SELECT file_path, name, qualname, kind, lineno FROM symbols "
-            f"WHERE {' AND '.join(def_clauses)} ORDER BY file_path, lineno LIMIT 20",
-            def_params,
-        ).fetchall()
-        # Narrow definitions when owner_hint is supplied and explicit matches exist
-        if owner_hint:
-            exact_defs = [
-                d for d in def_rows
-                if d["qualname"] == norm or d["qualname"].endswith(f".{norm}")
-            ]
-            if exact_defs:
-                def_rows = exact_defs
-
-        def_files = {d["file_path"] for d in def_rows}
-        def_quals = {d["qualname"] for d in def_rows}
-        def_sites = {(d["file_path"], int(d["lineno"])) for d in def_rows}
-
-        importing_files: set[str] = set()
-        if def_files:
-            marks = ",".join("?" for _ in def_files)
-            for er in conn.execute(
-                f"SELECT DISTINCT src_file FROM edges WHERE dst_target IN ({marks})",
-                tuple(sorted(def_files)),
-            ).fetchall():
-                importing_files.add(er["src_file"])
-
-        ref_clauses = ["target_name=?"]
-        ref_params: list[Any] = [leaf]
-        if relative_path.strip():
-            rel_scope = _normalize_targets(root_p, cfg, [relative_path])[0]
-            ref_clauses.append("(src_file=? OR src_file LIKE ?)")
-            ref_params.extend([rel_scope, f"{rel_scope}/%"])
-
-        ref_rows = conn.execute(
-            "SELECT src_file, caller_qualname, target_name, target_qual, ref_kind, lineno "
-            f"FROM symbol_refs WHERE {' AND '.join(ref_clauses)} ORDER BY src_file, lineno LIMIT 400",
-            ref_params,
-        ).fetchall()
-
-        scored: list[tuple[int, str, int, dict[str, Any]]] = []
-        for r in ref_rows:
-            sf = r["src_file"]
-            ln = int(r["lineno"])
-            if (sf, ln) in def_sites:
-                continue
-            tq = r["target_qual"]
-            rk = r["ref_kind"]
-            owner_match = (tq == norm) or any(tq == dq or dq.endswith(f".{tq}") for dq in def_quals)
-            tq_prefix = tq.split(".", 1)[0] if "." in tq else ""
-            explicit_other_owner = False
-            if owner_hint and "." in tq and tq != norm and not tq.endswith(f".{norm}"):
-                if rk == "method_call" or (tq_prefix and tq_prefix[0].isupper() and tq_prefix != owner_hint):
-                    explicit_other_owner = True
-            if owner_match and not explicit_other_owner:
-                conf, c_rank = "high", 0
-            elif (sf in def_files or sf in importing_files) and not explicit_other_owner:
-                conf, c_rank = "high", 1
-            elif rk in ("import_ref", "inherit", "decorator") and not explicit_other_owner:
-                conf, c_rank = "medium", 2
-            elif explicit_other_owner:
-                conf, c_rank = "other_owner", 4
-            else:
-                conf, c_rank = "name_match", 3
-
-            entry: dict[str, Any] = {
-                "file_path": sf,
-                "lineno": ln,
-                "caller": r["caller_qualname"],
-                "target_qual": tq,
-                "ref_kind": rk,
-                "confidence": conf,
-            }
-            scored.append((c_rank, sf, ln, entry))
-
-        scored.sort(key=lambda x: (x[0], x[1], x[2]))
-        cap = max(1, int(limit))
-        refs_out: list[dict[str, Any]] = []
-        for _, _, _, entry in scored[:cap]:
-            if include_snippets:
-                snip, _ = _read_safe_lines(root_p, cfg, entry["file_path"], entry["lineno"], entry["lineno"], max_lines=1)
-                if snip:
-                    s_clean = snip.strip()
-                    entry["snippet"] = s_clean[:157] + "..." if len(s_clean) > 160 else s_clean
-            refs_out.append(entry)
-
-        defs_compact = [
-            {"file_path": d["file_path"], "qualname": d["qualname"], "kind": d["kind"], "lineno": int(d["lineno"])}
-            for d in def_rows[:5]
-        ]
-        return {
-            "query": name_path,
-            "definitions": defs_compact,
-            "total_matches": len(scored),
-            "count": len(refs_out),
-            "references": refs_out,
-        }
+        return _find_references_in_conn(
+            root_p,
+            cfg,
+            conn,
+            name_path,
+            definition_file=definition_file,
+            relative_path=relative_path,
+            include_snippets=include_snippets,
+            limit=limit,
+        )
     finally:
         conn.close()

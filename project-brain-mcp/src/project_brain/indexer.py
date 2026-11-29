@@ -9,6 +9,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import sqlite3
+import time
 from typing import Any
 
 from project_brain import INDEX_SCHEMA_VERSION
@@ -572,9 +573,12 @@ def _extract_python_refs(tree: ast.AST, aliases: dict[str, str]) -> list[tuple]:
 
         def visit_Call(self, node: ast.Call) -> None:
             fn = node.func
+            call_leaf = ""
             if isinstance(fn, ast.Name):
+                call_leaf = fn.id
                 _add(self.caller, fn.id, aliases.get(fn.id, fn.id), "call", node.lineno)
             elif isinstance(fn, ast.Attribute):
+                call_leaf = fn.attr
                 if isinstance(fn.value, ast.Name):
                     obj = fn.value.id
                     if obj in ("self", "cls") and self.class_stack:
@@ -584,6 +588,26 @@ def _extract_python_refs(tree: ast.AST, aliases: dict[str, str]) -> list[tuple]:
                         _add(self.caller, fn.attr, f"{mapped}.{fn.attr}", "attr_call", node.lineno)
                 else:
                     _add(self.caller, fn.attr, fn.attr, "attr_call", node.lineno)
+
+            # Capture dynamic string-literal attribute targets (patch.object, monkeypatch.setattr, getattr/setattr/hasattr/delattr)
+            if call_leaf in ("object", "setattr", "delattr", "getattr", "hasattr"):
+                is_dynamic_helper = (
+                    (isinstance(fn, ast.Name) and call_leaf in ("getattr", "setattr", "hasattr", "delattr"))
+                    or (isinstance(fn, ast.Attribute) and call_leaf in ("object", "setattr", "delattr"))
+                )
+                if is_dynamic_helper:
+                    attr_node: ast.AST | None = node.args[1] if len(node.args) >= 2 else None
+                    if attr_node is None:
+                        for kw in node.keywords:
+                            if kw.arg in ("attribute", "name"):
+                                attr_node = kw.value
+                                break
+                    if isinstance(attr_node, ast.Constant) and isinstance(attr_node.value, str):
+                        attr_name = attr_node.value.strip()
+                        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", attr_name):
+                            obj_info = _expr_tail(node.args[0]) if node.args else None
+                            qual = f"{obj_info[1]}.{attr_name}" if obj_info else attr_name
+                            _add(self.caller, attr_name, qual, "dynamic_attr", node.lineno)
             self.generic_visit(node)
 
     _Visitor().visit(tree)
@@ -1036,11 +1060,15 @@ def build_or_update_index(
                 )
                 updated += 1
 
+        if updated > 0 or removed or force or not prev_ver or not prev_cfg:
             now_iso = datetime.now(timezone.utc).isoformat()
-            conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)", (INDEX_SCHEMA_VERSION,))
-            conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('config_hash', ?)", (cfg_hash,))
-            conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('updated_at', ?)", (now_iso,))
+            with conn:
+                conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)", (INDEX_SCHEMA_VERSION,))
+                conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('config_hash', ?)", (cfg_hash,))
+                conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('updated_at', ?)", (now_iso,))
 
+        _LAST_REFRESH_CACHE[(str(root_p), str(db_p))] = (time.monotonic(), cfg_hash)
+        updated_at_row = conn.execute("SELECT value FROM meta WHERE key='updated_at'").fetchone()
         return {
             "db_path": str(db_p),
             "updated_files": updated,
@@ -1052,7 +1080,7 @@ def build_or_update_index(
             "total_symbol_refs": conn.execute("SELECT COUNT(*) FROM symbol_refs").fetchone()[0],
             "total_doc_sections": conn.execute("SELECT COUNT(*) FROM doc_sections").fetchone()[0],
             "total_issues": conn.execute("SELECT COUNT(*) FROM issues").fetchone()[0],
-            "updated_at": conn.execute("SELECT value FROM meta WHERE key='updated_at'").fetchone()[0],
+            "updated_at": updated_at_row[0] if updated_at_row else "",
         }
     finally:
         conn.close()
@@ -1082,14 +1110,59 @@ def _insert_symbols_edges(
         )
 
 
+_LAST_REFRESH_CACHE: dict[tuple[str, str], tuple[float, str]] = {}
+
+
+def _targets_stale(root_p: Path, conn: sqlite3.Connection, check_paths: list[str] | None) -> bool:
+    """Quick O(k) stat check on specific target paths so edited targets refresh immediately even inside TTL."""
+    if not check_paths:
+        return False
+    for raw in check_paths:
+        if not raw:
+            continue
+        p = Path(raw)
+        full = p.resolve() if p.is_absolute() else (root_p / raw).resolve()
+        if not full.is_relative_to(root_p) or not full.is_file():
+            continue
+        rel = full.relative_to(root_p).as_posix()
+        try:
+            st = full.stat()
+        except OSError:
+            continue
+        row = conn.execute("SELECT mtime_ns, size_bytes FROM files WHERE path=?", (rel,)).fetchone()
+        if row is None or (int(row[0]), int(row[1])) != (st.st_mtime_ns, st.st_size):
+            return True
+    return False
+
+
 def open_readonly_or_refresh(
     root: Path | str | None = None,
     db_path: Path | str | None = None,
+    *,
+    ttl_sec: float = 0.0,
+    check_paths: list[str] | None = None,
 ) -> tuple[Path, dict[str, Any], sqlite3.Connection]:
     root_p = resolve_root(root)
     cfg = load_config(root_p)
     db_p = resolve_db_path(root_p, db_path)
-    build_or_update_index(root_p, db_p, force=False)
-    conn = sqlite3.connect(str(db_p))
+    cache_key = (str(root_p), str(db_p))
+    need_refresh = True
+
+    if ttl_sec > 0.0 and db_p.is_file():
+        cached = _LAST_REFRESH_CACHE.get(cache_key)
+        cfg_hash = config_fingerprint(cfg)
+        if cached is not None and (time.monotonic() - cached[0]) < ttl_sec and cached[1] == cfg_hash:
+            try:
+                ro_conn = sqlite3.connect(f"file:{db_p}?mode=ro", uri=True)
+                ro_conn.row_factory = sqlite3.Row
+                if not _targets_stale(root_p, ro_conn, check_paths):
+                    return root_p, cfg, ro_conn
+                ro_conn.close()
+            except sqlite3.Error:
+                pass
+
+    if need_refresh:
+        build_or_update_index(root_p, db_p, force=False)
+    conn = sqlite3.connect(f"file:{db_p}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     return root_p, cfg, conn

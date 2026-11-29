@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import os
 from pathlib import Path
 import sys
 from typing import Any
@@ -25,6 +26,17 @@ from project_brain.indexer import build_or_update_index
 
 SERVER_INFO = {"name": "project-brain", "version": __version__}
 
+
+def _default_refresh_ttl() -> float:
+    raw = os.environ.get("PROJECT_BRAIN_REFRESH_TTL", "3.0").strip()
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return 3.0
+
+
+_MCP_REFRESH_TTL_SEC = _default_refresh_ttl()
+
 _ROOT_PROP = {
     "type": "string",
     "description": "Optional project root directory path. Pass the active workspace root when working outside the server's default root.",
@@ -39,9 +51,10 @@ _BASE_TOOLS = [
     {
         "name": "brain_edit_brief",
         "description": (
-            "Call BEFORE editing files. Returns path-matched custom contracts, doc excerpts, "
-            "recommended checks, Python/JS/TS/C#/Go/Rust code graph impact, covering tests, "
-            "open issues, and active work claims."
+            "Call BEFORE editing or researching files. Returns path-matched custom contracts, doc excerpts, "
+            "recommended checks, Python/JS/TS/C#/Go/Rust code graph impact, covering tests, open issues, and active work claims. "
+            "Pass optional `symbols` (e.g. ['MyClass.run']) to bundle target symbol bodies and ranked cross-file callers in ONE call. "
+            "Note for subagents: built-in MCP-less research subagents cannot call brain_*; spawn MCP-enabled subagents instead."
         ),
         "inputSchema": {
             "type": "object",
@@ -52,6 +65,13 @@ _BASE_TOOLS = [
                 "max_symbols": {"type": "integer", "default": 15},
                 "max_edges": {"type": "integer", "default": 15},
                 "include_roster": {"type": "boolean", "default": False},
+                "symbols": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional target symbol names or Class.method paths to bundle definitions, body slices, and ranked cross-file callers in one call.",
+                },
+                "symbol_max_body_lines": {"type": "integer", "default": 80},
+                "max_symbol_refs": {"type": "integer", "default": 15},
             },
             "required": ["paths"],
         },
@@ -71,24 +91,40 @@ _BASE_TOOLS = [
     },
     {
         "name": "brain_symbols_overview",
-        "description": "Zero-LSP structural symbol outline (classes/functions/methods with line spans) for a file or folder before reading full code.",
+        "description": (
+            "Zero-LSP compact structural symbol outline (qualname, kind, line spans) for a file or folder before reading full code. "
+            "Pass include_signature=true only when full signatures or docstrings are needed."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "Repo-relative source file or directory path."},
                 "depth": {"type": "integer", "default": 2, "description": "1 = top-level classes/functions only; 2 = include methods."},
                 "limit": {"type": "integer", "default": 80},
+                "include_signature": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Include full signature and docstring preview (default False for compact token-saving output).",
+                },
             },
             "required": ["path"],
         },
     },
     {
         "name": "brain_find_symbol",
-        "description": "Locate symbol definitions by name or Class.method / Class/method path, optionally returning only that symbol's source body lines.",
+        "description": (
+            "Locate symbol definitions by name or Class.method / Class/method path, optionally returning only that symbol's source body lines. "
+            "Prefer `name_paths` array to batch-lookup multiple symbols in ONE call instead of repeated single calls."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "name_path": {"type": "string", "description": "Symbol name or qualified path (e.g. 'MyClass.run' or 'MyClass/run')."},
+                "name_path": {"type": "string", "default": "", "description": "Single symbol name or qualified path (e.g. 'MyClass.run' or 'MyClass/run')."},
+                "name_paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Batch list of symbol names or Class.method paths to look up in ONE call.",
+                },
                 "relative_path": {"type": "string", "default": "", "description": "Optional repo-relative file or folder scope."},
                 "kind": {"type": "string", "default": "", "description": "Optional kind filter (function, method, class, cs_type, cs_method, js_function, etc.)."},
                 "include_body": {"type": "boolean", "default": False},
@@ -96,12 +132,15 @@ _BASE_TOOLS = [
                 "max_body_lines": {"type": "integer", "default": 120},
                 "limit": {"type": "integer", "default": 10},
             },
-            "required": ["name_path"],
+            "required": [],
         },
     },
     {
         "name": "brain_find_references",
-        "description": "Find caller-qualified references/usages of a symbol across files, ranked by qualifier & import-graph confidence.",
+        "description": (
+            "Find caller-qualified references/usages of a symbol across files, ranked by qualifier & import-graph confidence "
+            "(also catches dynamic string refs such as patch.object / monkeypatch.setattr / getattr)."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -133,11 +172,19 @@ _BASE_TOOLS = [
     },
     {
         "name": "brain_issues",
-        "description": "Query structured issues parsed from Markdown issue trackers.",
+        "description": (
+            "Query structured issues parsed from Markdown issue trackers. "
+            "Pass `keywords` array to OR-match multiple related topics in ONE call instead of looping single queries."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "query": {"type": "string", "default": ""},
+                "keywords": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional list of OR-matched keywords to query multiple topics in a single call.",
+                },
                 "status": {"type": "string", "default": "open"},
                 "limit": {"type": "integer", "default": 15},
                 "include_detail": {"type": "boolean", "default": False},
@@ -247,11 +294,31 @@ def _serialize_with_budget(payload: dict[str, Any], max_response_chars: int) -> 
                     if isinstance(item.get(k), list) and len(item[k]) > cap:
                         item[k] = item[k][:cap]
 
-    # 3) Shrink search/issues/graph result lists
+    # 2.5) Shrink bundled symbol_details bodies & references
+    sym_details = trimmed.get("symbol_details")
+    if isinstance(sym_details, list) and len(_dump_compact(trimmed)) > max_response_chars:
+        for sd in sym_details:
+            if not isinstance(sd, dict):
+                continue
+            for m in sd.get("definitions") or []:
+                if isinstance(m, dict) and isinstance(m.get("body"), str) and len(m["body"]) > 240:
+                    m["body"] = m["body"][:200] + "\n...[budget-trimmed]"
+            if isinstance(sd.get("references"), list) and len(sd["references"]) > 5:
+                sd["references"] = sd["references"][:5]
+        while len(sym_details) > 1 and len(_dump_compact(trimmed)) > max_response_chars:
+            sym_details.pop()
+
+    # 3) Shrink search/issues/graph/batch-symbol result lists
     if isinstance(trimmed.get("results"), list):
         for r in trimmed["results"]:
-            if isinstance(r, dict) and isinstance(r.get("excerpt"), str) and len(r["excerpt"]) > 160:
+            if not isinstance(r, dict):
+                continue
+            if isinstance(r.get("excerpt"), str) and len(r["excerpt"]) > 160:
                 r["excerpt"] = r["excerpt"][:140] + "..."
+            if isinstance(r.get("matches"), list):
+                for m in r["matches"]:
+                    if isinstance(m, dict) and isinstance(m.get("body"), str) and len(m["body"]) > 240:
+                        m["body"] = m["body"][:200] + "\n...[budget-trimmed]"
         while len(trimmed["results"]) > 1 and len(_dump_compact(trimmed)) > max_response_chars:
             trimmed["results"].pop()
 
@@ -307,11 +374,14 @@ def _resolve_call_root(default_root: Path, default_db: Path | None, args: dict[s
     target = Path(raw_root).expanduser().resolve()
     if not target.is_dir():
         raise BrainError(f"Requested project root does not exist: {raw_root}")
+    if target == default_root.resolve():
+        return default_root, default_db
     return target, None
 
 
 def _dispatch_tool(root: Path, db_path: Path | None, name: str, args: dict[str, Any]) -> dict[str, Any]:
     target_root, target_db = _resolve_call_root(root, db_path, args)
+    ttl_sec = _MCP_REFRESH_TTL_SEC
     if name == "brain_edit_brief":
         return get_edit_brief(
             target_root,
@@ -321,7 +391,11 @@ def _dispatch_tool(root: Path, db_path: Path | None, name: str, args: dict[str, 
             max_symbols=int(args.get("max_symbols", 15)),
             max_edges=int(args.get("max_edges", 15)),
             include_roster=bool(args.get("include_roster", False)),
+            symbols=args.get("symbols") or None,
+            symbol_max_body_lines=int(args.get("symbol_max_body_lines", 80)),
+            max_symbol_refs=int(args.get("max_symbol_refs", 15)),
             db_path=target_db,
+            ttl_sec=ttl_sec,
         )
     if name == "brain_code_graph":
         return query_code_graph(
@@ -330,6 +404,7 @@ def _dispatch_tool(root: Path, db_path: Path | None, name: str, args: dict[str, 
             kind=str(args.get("kind", "auto")),
             limit=int(args.get("limit", 15)),
             db_path=target_db,
+            ttl_sec=ttl_sec,
         )
     if name == "brain_symbols_overview":
         return get_symbols_overview(
@@ -337,7 +412,9 @@ def _dispatch_tool(root: Path, db_path: Path | None, name: str, args: dict[str, 
             str(args.get("path", "")),
             depth=int(args.get("depth", 2)),
             limit=int(args.get("limit", 80)),
+            include_signature=bool(args.get("include_signature", False)),
             db_path=target_db,
+            ttl_sec=ttl_sec,
         )
     if name == "brain_find_symbol":
         return find_symbol(
@@ -349,7 +426,9 @@ def _dispatch_tool(root: Path, db_path: Path | None, name: str, args: dict[str, 
             substring_matching=bool(args.get("substring_matching", False)),
             max_body_lines=int(args.get("max_body_lines", 120)),
             limit=int(args.get("limit", 10)),
+            name_paths=args.get("name_paths") or None,
             db_path=target_db,
+            ttl_sec=ttl_sec,
         )
     if name == "brain_find_references":
         return find_references(
@@ -360,6 +439,7 @@ def _dispatch_tool(root: Path, db_path: Path | None, name: str, args: dict[str, 
             include_snippets=bool(args.get("include_snippets", True)),
             limit=int(args.get("limit", 20)),
             db_path=target_db,
+            ttl_sec=ttl_sec,
         )
     if name == "brain_search_docs":
         return search_docs(
@@ -369,15 +449,18 @@ def _dispatch_tool(root: Path, db_path: Path | None, name: str, args: dict[str, 
             limit=int(args.get("limit", 8)),
             excerpt_chars=int(args.get("excerpt_chars", 320)),
             db_path=target_db,
+            ttl_sec=ttl_sec,
         )
     if name == "brain_issues":
         return query_issues(
             target_root,
             query=str(args.get("query", "")),
+            keywords=args.get("keywords") or None,
             status=str(args.get("status", "open")),
             limit=int(args.get("limit", 15)),
             include_detail=bool(args.get("include_detail", False)),
             db_path=target_db,
+            ttl_sec=ttl_sec,
         )
     if name == "brain_guard":
         return run_guard(target_root, paths=args.get("paths") or None, staged_only=bool(args.get("staged_only", False)))
@@ -425,7 +508,8 @@ def handle_message(root: Path, msg: dict[str, Any], *, db_path: Path | None = No
         targs = params.get("arguments") or {}
         try:
             payload = _dispatch_tool(root, db_path, tname, targs)
-            max_resp = int(targs.get("max_response_chars", 10000))
+            default_budget = 14000 if (tname == "brain_edit_brief" and targs.get("symbols")) else 10000
+            max_resp = int(targs.get("max_response_chars", default_budget))
             return {
                 "jsonrpc": "2.0",
                 "id": msg_id,

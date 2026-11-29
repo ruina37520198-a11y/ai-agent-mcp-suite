@@ -15,10 +15,11 @@
 2. 乾脆不讀文件，直接漏掉重要架構契約、或改了後端 API 卻忘了改前端呼叫。
 
 **Project Brain 的做法：**
-- **`brain_edit_brief`**：傳入你要改的檔案路徑，一次只吐出「跟這幾個檔案相關的契約規則、上下游程式碼呼叫鏈（Python / JS / TS / HTML / C# / Go / Rust）、對應測試、未結案議題與同事認領狀態」。
-- **`brain_symbols_overview` / `brain_find_symbol` / `brain_find_references`**：免啟動 LSP 即可查檔案大綱（含起訖行號）、按需只讀單一類別／函式本體，以及追跨檔呼叫與繼承引用鏈（依限定名與匯入圖做可信度排序）。
-- **`brain_search_docs`**：內建支援中文 trigram 與分詞雙引擎 FTS5。預設 `scope="active"` 只檢索 `AGENTS.md`、現行文件、問題清單、Skills 與模組 README；`docs/archive/`、`docs/logs/`、未歸檔草稿與隱藏 dot 資料夾預設完全隔離。
+- **`brain_edit_brief`**：傳入你要改的檔案路徑（並可選填 `symbols=["MyClass.run"]`），一次只吐出「跟這幾個檔案相關的契約規則、上下游程式碼呼叫鏈（Python / JS / TS / HTML / C# / Go / Rust）、對應測試、未結案議題、目標符號本體與跨檔呼叫者，以及同事認領狀態」。
+- **`brain_symbols_overview` / `brain_find_symbol` / `brain_find_references`**：免啟動 LSP 即可查精簡檔案大綱（預設只回傳 `qualname`／`kind`／`lines`，按需再加 `include_signature=True`）、支援 `name_paths=[...]` 單次批次查多個符號本體，以及追跨檔呼叫、繼承與動態字串引用（涵蓋 `patch.object`／`monkeypatch.setattr`／`getattr`）。
+- **`brain_search_docs` 與 `brain_issues`**：內建支援中文 trigram 與分詞雙引擎 FTS5。預設 `scope="active"` 只檢索 `AGENTS.md`、現行文件、問題清單、Skills 與模組 README；`docs/archive/`、`docs/logs/`、未歸檔草稿與隱藏 dot 資料夾預設完全隔離。`brain_issues` 支援 `keywords=[...]` 單次多關鍵字 OR 查詢。
 - **`brain_guard`**：在 commit 前直接讀取 **Git 暫存區實際 blob（`git diff -z` + `git show :<path>`）**，攔截 API Key／私鑰外洩、寫死個人路徑、禁提交檔案與你自己定義的規則。
+- **低延遲唯讀查詢**：MCP 預設採用唯讀 SQLite URI 連線＋快取 TTL（`PROJECT_BRAIN_REFRESH_TTL`，預設 `3.0` 秒）搭配目標檔案即時 `O(k)` mtime 檢查，避免連續查詢反覆掃描整個倉庫，同時確保剛改過的檔案立刻刷新。
 
 ---
 
@@ -99,9 +100,11 @@ project-brain config add-protected \
 
 ---
 
-## Plugin 打包模板與跨專案切換
+## Plugin 打包模板、子代理與跨專案切換
 
-- **跨專案動態切換（單一全域 MCP）**：所有 MCP 工具都支援選填 `root` 參數（例如 `brain_edit_brief(..., root="/path/to/repo")`），讓 Antigravity 全域只需掛一支 `project-brain` 就能隨時切換查詢不同專案的 `.project-brain.json` 與文件。
+- **跨專案動態切換（單一全域 MCP、不汙染外部倉庫）**：所有 MCP 工具都支援選填 `root` 參數（例如 `brain_edit_brief(..., root="/path/to/repo")`），讓 Antigravity 全域只需掛一支 `project-brain` 就能隨時切換查詢不同專案。若外部專案尚未建立 `.project-brain.json`，索引會自動寫入使用者快取目錄（`~/.cache/project-brain/repos/`，可用 `PROJECT_BRAIN_CACHE_DIR` 覆蓋），**不會在對方倉庫殘留未追蹤的 `.project-brain/` 資料夾**。
+- **子代理使用 MCP 注意事項（Antigravity 必讀）**：內建的 `research` 子代理位於不含本機 MCP 的沙盒，**預設看不到 `project-brain` MCP**，會退回暴力讀檔、耗費大量 token。派子代理查程式碼、契約或呼叫鏈時，請改用 `TypeName="self"`、`/swarm` worker，或用 `define_subagent(..., EnableMCPTools=True, EnableWriteTools=False)` 建立帶 MCP 的唯讀研究子代理，才能真正發揮 Project Brain 效果。
+- **實測效能與 Token 報告**：見 [docs/BENCHMARK.md](docs/BENCHMARK.md)（暖查詢加速 129×～320×、多代理實戰提速 2.1×～2.5×、Token 節省 70%～92%，含零設定外部倉庫實測）。
 - **Antigravity Plugin**：見 [plugins/antigravity/project-brain/README.md](plugins/antigravity/project-brain/README.md)
 - **Claude Code Plugin**：見 [plugins/claude-code/project-brain/README.md](plugins/claude-code/project-brain/README.md)
 
