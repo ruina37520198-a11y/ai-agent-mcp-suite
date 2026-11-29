@@ -1,6 +1,6 @@
-# Project Brain v0.6.0 Benchmark & Evaluation Report
+# Project Brain v0.7.1 Benchmark & Evaluation Report
 
-> 本報告完整記錄 `project-brain-mcp` 從 v0.1 到 **v0.6.0** 在兩大截然不同場景下的實測數據：**（A）已建好 `.md` 文件與契約的暖機專案（主場環境）**，以及 **（B）完全陌生、零設定、含首次冷啟動建索引的外部大型開源倉庫（SWE-bench Pro 四輪 32 題、64+ 場次跨語言壓力測試，最高達 15,124 檔）**。
+> 本報告完整記錄 `project-brain-mcp` 從 v0.1 到 **v0.7.1** 在兩大截然不同場景下的實測數據：**（A）已建好 `.md` 文件與契約的暖機專案（主場環境）**，以及 **（B）完全陌生、零設定、含首次冷啟動建索引的外部大型開源倉庫（SWE-bench Pro 五輪 40 題／四輪完全未見題庫 32 題累計、64+ 場次跨語言壓力測試，最高達 15,124 檔）**。
 
 ## Test Environment & Methodology
 
@@ -9,24 +9,26 @@
 - **Warm Initialized Scenarios (Part 1–3)**:
   - **Intra-repo (`T1`–`T3`)**: Real production Python + Web (HTML/JS) repository with ~2,885 indexed files, 20,993 symbols, 20,948 dependency/API edges, 138,378 symbol references, 7,228 Markdown sections, and 83 structured issues (`.project-brain.json` + tiered `.md` docs & contracts configured).
   - **External zero-config repo (`T4`)**: Independent Python MCP repository (`ai-roundtable-mcp`, ~30 tracked files, **no `.project-brain.json`**) queried cross-repo via `root="<external path>"`.
-- **Cold-Start Uninitialized External Stress Test (Part 4 — SWE-bench Pro R1–R4)**:
-  - **32 completely unseen multi-file localization tasks** across 4 rounds (`S1`–`S8`, `N1`–`N8`, `M1`–`M8`, `P1`–`P8`) spanning **Python, Go, JavaScript, and TypeScript / React TSX** across **10+ open-source repositories** (`ansible/ansible`, `qutebrowser/qutebrowser`, `internetarchive/openlibrary`, `flipt-io/flipt`, `navidrome/navidrome`, `future-architect/vuls`, `NodeBB/NodeBB`, `element-hq/element-web`, `tutao/tutanota`, `protonmail/webclients` — up to **15,124 files**).
+- **Cold-Start Uninitialized External Stress Test (Part 4 — SWE-bench Pro R1–R5)**:
+  - **40 multi-file localization tasks** across 5 rounds (`S1`–`S8`, `N1`–`N8`, `M1`–`M8`, `P1`–`P8`, `Q1`–`Q8`; **32 completely unseen non-overlapping tasks** across R2–R5) spanning **Python, Go, JavaScript, and TypeScript / React TSX** across **10+ open-source repositories** (`ansible/ansible`, `qutebrowser/qutebrowser`, `internetarchive/openlibrary`, `flipt-io/flipt`, `navidrome/navidrome`, `future-architect/vuls`, `NodeBB/NodeBB`, `element-hq/element-web`, `tutao/tutanota`, `protonmail/webclients` — up to **15,124 files**).
   - **Strong `git grep` Control**: Unlike restricted read-only controls, every SWE-bench Pro `No-Brain` subagent had full read-only shell access (`git grep`, `git ls-files`, `read_file`).
   - **Worst-Case Cold Start**: Every SWE-bench Pro repo had **zero `.project-brain.json`**, **zero pre-built SQLite cache**, and **zero curated `.md` contracts** — every `Brain` agent paid the cold-start full-repo indexing cost inside its timed run, storing indexes cleanly under `~/.cache/project-brain/repos/` (**0 dirty directories** in every tested repo).
 
 ---
 
-## 1. Direct Query Latency & Cold-Start Indexing Speed
+## 1. Direct Query Latency, Memory Footprint & Cold-Start Indexing Speed
 
-### Warm Query Latency (~2,885-file initialized repo)
+### Warm Query Latency & Memory Footprint (~2,885-file initialized repo)
 
-| Operation | v0.1 Latency | v0.2–v0.6 Warm Avg | Speedup | Payload Size |
-| --- | ---: | ---: | ---: | --- |
+| Operation | v0.1 Latency | **v0.7.x Warm Avg** | Speedup / RAM | Payload Size |
+| --- | ---: | ---: | --- | --- |
 | `brain_edit_brief` (service module) | 1,750.7 ms | **13.54 ms** | **129x** | 3,981 -> 3,855 chars |
 | `brain_symbols_overview` (104-symbol JS file) | 536.2 ms | **3.81 ms** | **141x** | 13,541 -> **5,334 chars (-60.6%)** |
 | `brain_search_docs` (CJK+EN, `scope="active"`) | 565.0 ms | **4.37 ms** | **129x** | 3,418 chars |
 | `brain_issues` (`status="open"`) | 649.7 ms | **2.03 ms** | **320x** | 3,999 chars |
 | `brain_find_references` (cross-file + dynamic mock) | — | **7.96 ms** | — | 4,851 chars |
+| `brain_code_graph` compound (`include_body+refs`) | — | **22.4 ms** | **328 KB peak / 25 KB retained** | Definitions + bodies + callers |
+| `brain_search_code` streaming (1,549 source files) | — | **259.2 ms** | **3.4 MB peak / 0.1 MB retained** | Symbol-annotated hits (0 DB bloat) |
 
 ### Cold-Start Full-Repo Indexing Evolution (Windows NTFS, Uninitialized External Repos)
 
@@ -81,33 +83,48 @@ When a project has `.project-brain.json` and structured `.md` contracts/issues/d
 
 ---
 
-## 4. Cold-Start Uninitialized External Stress Test (SWE-bench Pro — 4 Rounds, 32 Unseen Tasks)
+## 4. Cold-Start Uninitialized External Stress Test (SWE-bench Pro — 5 Rounds, 32 Unseen R2–R5 Tasks)
 
-To test Project Brain under the **hardest possible worst-case conditions** — completely unfamiliar external repositories (up to **15,124 files**), **no `.project-brain.json`**, **no `.md` contracts**, cold SQLite build included inside the timed run, and competing head-to-head against a **strong `git grep` + `read_file` baseline** — we ran four sequential optimization & evaluation rounds on official `ScaleAI/SWE-bench_Pro` multi-file localization tasks (scored objectively against official Gold Patches).
+To test Project Brain under the **hardest possible worst-case conditions** — completely unfamiliar external repositories (up to **15,124 files**), **no `.project-brain.json`**, **no `.md` contracts**, cold SQLite build included inside the timed run, and competing head-to-head against a **strong `git grep` + `read_file` baseline** — we ran five sequential optimization & evaluation rounds on official `ScaleAI/SWE-bench_Pro` multi-file localization tasks (scored objectively against official Gold Patches).
 
-### Cross-Version Evolution (v0.2 -> v0.6)
+### Cross-Version Evolution (v0.2 -> v0.7)
 
-| Round / Version | Tasks (Repos) | Peak Cold MCP Wait | Wall-Clock vs `git grep` | Turns vs `git grep` | Uncached vs `git grep` | Cache Read vs `git grep` | Code Recall / Precision |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| **R1 `v0.2.0`** (`S1`–`S8`) | 8 tasks (Py/Go/JS/TS) | 58.0 s | +33.4% | -6.7% | -0.7% | -5.3% | Recall tied (90.9%) |
-| **R1 `v0.3.0`** (`S1`–`S8`, concurrent MCP) | 8 tasks (same R1) | 25.0 s | +13.5% | -11.9% | +0.4% | -11.5% | Recall tied (90.9%) |
-| **R2 `v0.4.0`** (`N1`–`N8`, fresh unseen) | 8 tasks (34 gold files) | 23.0 s | **-18.9% (-415s)** | **-21.6%** | **-11.8%** | **-30.9%** | **+3.0 pts recall** / +0.2 pts prec |
-| **R3 `v0.5.0`** (`M1`–`M8`, fresh unseen) | 8 tasks (31 gold files) | 18.0 s | +17.0% (`M3` Go outlier) | **-11.8%** | +7.3% | **-15.0%** | Recall tied / **100.0% prec (+10.3 pts)** |
-| **R4 `v0.6.0`** (`P1`–`P8`, fresh unseen, up to 9,354 files) | 8 tasks (28 gold files) | **13.0 s** | +3.7% (Go/JS/TS 4/4 wins) | **-1.4%** | **-15.1%** | **-8.8%** | Code recall tied (96.2%) / Prec tied |
-| **Pooled R2 + R3 + R4 (`v0.4`–`v0.6`)** | **24 unseen tasks (48 runs)** | **13–23 s** | **-2.0% (-106 s)** | **-11.8% (-50 turns)** | **-7.0% (-180.8K)** | **-19.1% (-4.80M)** | **+1.1 pts recall / +3.3 pts prec (94.0%)** |
+| Round / Version | Tasks (Repos) | Peak Cold MCP Wait | Wall-Clock vs `git grep` | Turns vs `git grep` | Uncached vs `git grep` | Cache Read vs `git grep` | Shell Cmds vs `git grep` | Code Recall / Precision |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| **R1 `v0.2.0`** (`S1`–`S8`) | 8 tasks (Py/Go/JS/TS) | 58.0 s | +33.4% | -6.7% | -0.7% | -5.3% | — | Recall tied (90.9%) |
+| **R1 `v0.3.0`** (`S1`–`S8`, concurrent MCP) | 8 tasks (same R1) | 25.0 s | +13.5% | -11.9% | +0.4% | -11.5% | — | Recall tied (90.9%) |
+| **R2 `v0.4.0`** (`N1`–`N8`, fresh unseen) | 8 tasks (34 gold files) | 23.0 s | **-18.9% (-415s)** | **-21.6%** | **-11.8%** | **-30.9%** | -46.8% | **+3.0 pts recall** / +0.2 pts prec |
+| **R3 `v0.5.0`** (`M1`–`M8`, fresh unseen) | 8 tasks (31 gold files) | 18.0 s | +17.0% (`M3` Go outlier) | **-11.8%** | +7.3% | **-15.0%** | -45.7% | Recall tied / **100.0% prec (+10.3 pts)** |
+| **R4 `v0.6.0`** (`P1`–`P8`, fresh unseen, up to 9,354 files) | 8 tasks (28 gold files) | **13.0 s** | +3.7% (Go/JS/TS 4/4 wins) | **-1.4%** | **-15.1%** | **-8.8%** | -51.4% | Code recall tied (96.2%) / Prec tied |
+| **R5 `v0.7.0`** (`Q1`–`Q8`, fresh unseen, 8 repos) | 8 tasks (26 gold files) | **13.0 s** (`5–7s` on 6/8 repos) | +0.9% (4/8 wins; `Q1 -92s`, `Q4 -86s`) | **-18.7%** | **-8.4%** | **-20.5%** | **-65.7%** | Recall tied (83.3%) / Prec tied (88.0%) |
+| **Pooled R2–R5 (`v0.4`–`v0.7`)** | **32 unseen tasks (64 runs)** | **5–23 s** | **-1.3% (-92 s)** | **-13.7% (-79 turns)** | **-7.3% (-245.8K)** | **-19.5% (-6.57M)** | **-52.3%** | **+0.8 pts recall / +2.6 pts prec (92.7%)** |
 
-### Pooled 24-Task Grand Totals (Rounds 2 + 3 + 4: Completely Unseen Cold-Start External Repos)
+### Pooled 32-Task Grand Totals (Rounds 2 + 3 + 4 + 5: Completely Unseen Cold-Start External Repos)
 
-| Aggregate Metric (24 Unseen SWE-bench Pro Tasks) | Strong `git grep` Control | **Project Brain (v0.4–v0.6)** | Delta |
+| Aggregate Metric (32 Unseen SWE-bench Pro Tasks, 64 Runs) | Strong `git grep` Control | **Project Brain (v0.4–v0.7)** | Delta |
 | --- | ---: | ---: | ---: |
-| Total wall-clock time | 5,347.0 s | **5,241.0 s** | **-106.0 s (-2.0%)** |
-| Agent turns | 422 | **372** | **-50 (-11.8%)** |
-| Uncached input tokens | 2,595.9K | **2,415.1K** | **-180.8K (-7.0%)** |
-| Cache-read tokens | 25.09M | **20.29M** | **-4.80M (-19.1%)** |
-| Shell `run_command` calls | 434 | **226** | **-208 (-47.9%)** |
-| Code gold-file recall (90 files) | 78/90 (86.7%) | **79/90 (87.8%)** | **+1.1 pts** |
-| Precision | 78/86 (90.7%) | **79/84 (94.0%)** | **+3.3 pts** |
-| Total MCP calls / errors / dirty repo dirs | — | **163 calls / 0 errors / 0 dirty** | 100% clean cache isolation |
+| Total wall-clock time | 6,955.0 s | **6,863.0 s** | **-92.0 s (-1.3%)** |
+| Agent turns | 577 | **498** | **-79 (-13.7%)** |
+| Uncached input tokens | 3,372.4K | **3,126.6K** | **-245.8K (-7.3%)** |
+| Cache-read tokens | 33.75M | **27.18M** | **-6.57M (-19.5%)** |
+| Output + thinking tokens | 610.1K | 612.9K | +2.8K (+0.46%, parity) |
+| Shell `run_command` calls | 574 | **274** | **-300 (-52.3%)** |
+| Code gold-file recall (114 files) | 98/114 (86.0%) | **99/114 (86.8%)** | **+0.8 pts** |
+| Precision | 100/111 (90.1%) | **101/109 (92.7%)** | **+2.6 pts** |
+| Total MCP calls / errors / dirty repo dirs | — | **257 calls / 0 errors / 0 dirty** | 100% clean cache isolation |
+
+### Round-5 Per-Task Breakdown (`Q1`–`Q8`, v0.7.0 Low-RAM Structural Upgrade)
+
+| Task | Repo / Lang (Files) | Strong `git grep` (Hit \| Time \| Turns \| Cache \| Shell) | **Brain v0.7.0** (Hit \| Time \| Turns \| Cache \| Shell) | Delta / Peak Cold MCP |
+| --- | --- | --- | --- | --- |
+| **Q1** | `ansible/ansible` (Py, 5,209) | 3/3 \| 357s \| 41T \| 2.88M \| 19 cmd | **3/3 \| 265s \| 19T \| 1.43M \| 6 cmd** | **-92s** (7.0s peak) |
+| **Q2** | `qutebrowser` (Py, 924) | 3/3 \| 214s \| 18T \| 1.03M \| 22 cmd | **3/3 \| 204s \| 14T \| 0.76M \| 1 cmd** | **-10s** (6.0s peak) |
+| **Q3** | `flipt-io/flipt` (Go, 1,094) | 2/3 \| 187s \| 20T \| 0.87M \| 12 cmd | **2/3 \| 158s \| 17T \| 0.75M \| 5 cmd** | **-29s** (5.0s peak) |
+| **Q4** | `navidrome` (Go, 898) | 3/4 \| 150s \| 10T \| 0.27M \| 11 cmd | **3/4 \| 64s \| 6T \| 0.12M \| 2 cmd** | **-86s / 2.34x** (5.0s peak) |
+| **Q5** | `NodeBB/NodeBB` (JS, 4,677) | 3/3 \| 78s \| 11T \| 0.37M \| 5 cmd | 3/3 \| 90s \| **10T \| 0.29M \| 1 cmd** | +12s (5.0s peak) |
+| **Q6** | `element-web` (TSX, 2,696) | 5/5 \| 122s \| 13T \| 0.65M \| 21 cmd | 5/5 \| 175s \| 14T \| 0.68M \| **15 cmd** | +53s (10.0s peak) |
+| **Q7** | `protonmail/webclients` (TS, 5,525) | 1/2 \| 327s \| 26T \| 1.49M \| 35 cmd | 1/2 \| 461s \| 28T \| 1.65M \| **16 cmd** | +134s (13.0s peak) |
+| **Q8** | `openlibrary` (Py, 1,605) | 2/2 \| 173s \| 16T \| 1.11M \| 15 cmd | 2/2 \| 205s \| 18T \| 1.21M \| **2 cmd** | +32s (6.0s peak) |
 
 ### What Each Version Fixed (Evidence-Driven Progression)
 - **v0.2.0**: Read-only SQLite URI + TTL cache (`129x–320x` faster warm queries), `brain_edit_brief(symbols=...)`, batch `find_symbol`, multi-keyword `brain_issues`, dynamic Python string refs (`patch.object`, `monkeypatch.setattr`, `getattr`), and zero-pollution external repo cache (`~/.cache/project-brain/repos/`).
@@ -115,12 +132,13 @@ To test Project Brain under the **hardest possible worst-case conditions** — c
 - **v0.4.0**: C-speed regex comment/string stripper + extension-first `os.scandir` (5x–7x faster parsing), batch `brain_code_graph(queries=...)` & `brain_find_references(name_paths=...)`, JS/TS `instanceof` refs, and Python/JS/TS/Go constant & enum symbols.
 - **v0.5.0**: 12-thread parallel file I/O + single-pass Python AST + `O(1)` in-memory Python & JS/TS import resolution + SQLite cold-start batch inserts (`ansible` `22.6s -> 1.86–3.15s`), Go unexported/exported package `var`/`const` + CRLF imports, TS `interface`/methods/`type`/JSX tags, and `stdin=DEVNULL` stdio guard hygiene.
 - **v0.6.0**: Go receiver methods (`pkg.Type.Method`, fixing `flipt` from slowest outlier to `-18s` faster win), Go file-local `const`/`var` argument refs, masked TS/TSX declaration parsing (zero comment false classes), multiline arrow/destructured React component full-body spans, uppercase TS enum member refs, and explicit batch `limit` + 16K batch response budget.
-- **v0.7.0** *(Low-RAM Structural Upgrade)*: 1-shot compound `brain_code_graph(include_body=True, include_refs=True)` (`22.4 ms`, `328 KB` peak transient RAM on 2,885-file repo), zero-DB-bloat streaming symbol-aware `brain_search_code` (`259 ms` across 1,549 files, `3.4 MB` peak transient RAM / `0.1 MB` retained, annotating every literal/regex hit with its enclosing `Class.method`), JS/TS barrel `re-export` 2-hop import confidence + alias symbols, TS class arrow-field methods & array-body arrow spans, and tighter cold-start chunk/thread caps (`128`-file batches, `<=8` I/O threads).
+- **v0.7.0** *(Low-RAM Structural Upgrade)*: 1-shot compound `brain_code_graph(include_body=True, include_refs=True)` (`22.4 ms`, `328 KB` peak transient RAM on 2,885-file repo), zero-DB-bloat streaming symbol-aware `brain_search_code` (`259 ms` across 1,549 files, `3.4 MB` peak transient RAM / `0.1 MB` retained, slashing Round-5 shell commands by **-65.7%**), JS/TS barrel `re-export` 2-hop import confidence + alias symbols, TS class arrow-field methods & array-body arrow spans, and tighter cold-start chunk/thread caps (`128`-file batches, `<=8` I/O threads).
+- **v0.7.1** *(Turn-1 UX & Polish)*: Explicitly labeled `[PRIMARY]` vs `[FOLLOW-UP]` MCP tool descriptions to reduce Turn-1 tool-selection thinking overhead, honored explicit batch `limit` up to 100 in `brain_search_code` (with hint if unsupported `scope` is passed), and added `truncated: true` to `brain_symbols_overview` when symbol count exceeds `limit`.
 
 ---
 
 ## 5. Practical Guidance & Trade-Offs
 
-- **Initialized `.md` repo vs cold-start repo**: On your active project with `.project-brain.json` and curated `.md` contracts/docs, indexes stay warm (`2–13ms` per query) and Project Brain delivers **2.1x–2.5x faster wall-clock and 70%–92% fewer tokens**. Even on completely unfamiliar, uninitialized 5,000–15,000 file open-source repos with zero `.md` contracts, v0.4–v0.6 still beats a strong `git grep` baseline on turns (`-11.8%`), cache tokens (`-19.1%`), uncached tokens (`-7.0%`), shell commands (`-47.9%`), and precision (`+3.3 pts`).
+- **Initialized `.md` repo vs cold-start repo**: On your active project with `.project-brain.json` and curated `.md` contracts/docs, indexes stay warm (`2–13ms` per query) and Project Brain delivers **2.1x–2.5x faster wall-clock and 70%–92% fewer tokens**. Even on completely unfamiliar, uninitialized 5,000–15,000 file open-source repos with zero `.md` contracts, v0.4–v0.7 still beats a strong `git grep` baseline across 32 unseen tasks on turns (`-13.7%`), cache tokens (`-19.5%`), uncached tokens (`-7.3%`), shell commands (`-52.3%`), recall (`+0.8 pts`), and precision (`+2.6 pts`), while keeping total Output + Thinking tokens at parity (`+0.46%`).
 - **Subagent MCP inheritance**: In Antigravity, the built-in `research` subagent runs in an isolated sandbox without local MCP servers. Always use MCP-enabled subagents (`TypeName="self"`, `/swarm` workers, or `define_subagent(..., EnableMCPTools=True, EnableWriteTools=False)`) for codebase/contract research.
 - **When to read directly**: For tiny, known single-file lookups (<50 lines in one file), reading that file directly is faster; for multi-file tracing, refactoring pre-flight checks, API cross-linking, or doc/issue lookups, Project Brain is consistently faster, cheaper, and more accurate.

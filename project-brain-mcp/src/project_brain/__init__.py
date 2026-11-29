@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-__version__ = "0.7.0"
+__version__ = "0.7.1"
 INDEX_SCHEMA_VERSION = "9"
 DEFAULT_CONFIG_NAME = ".project-brain.json"
 LOCAL_CONFIG_NAME = ".project-brain.local.json"

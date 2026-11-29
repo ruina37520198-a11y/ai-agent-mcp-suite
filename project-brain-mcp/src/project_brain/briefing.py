@@ -775,13 +775,16 @@ def get_symbols_overview(
                 if r["doc_summary"]:
                     entry["doc"] = r["doc_summary"]
             items.append(entry)
-        return {
+        result: dict[str, Any] = {
             "path": rel,
             "depth": int(depth),
             "total": len(filtered),
             "count": len(items),
             "symbols": items,
         }
+        if len(filtered) > len(items):
+            result["truncated"] = True
+        return result
     finally:
         conn.close()
 
@@ -1262,7 +1265,7 @@ def search_code(
     case_sensitive: bool = False,
     relative_path: str = "",
     lang: str = "",
-    limit: int = 25,
+    limit: int | None = None,
     ttl_sec: float = 0.0,
     db_path: Path | str | None = None,
 ) -> dict[str, Any]:
@@ -1292,7 +1295,7 @@ def search_code(
             ).fetchall()
         ]
         if batch:
-            per_lim = max(3, min(int(limit), 20))
+            per_lim = 20 if limit is None else max(3, min(int(limit), 100))
             results = [
                 _search_code_in_conn(
                     root_p,
@@ -1309,6 +1312,7 @@ def search_code(
             if len(batch) > 6:
                 resp["truncated_queries"] = len(batch) - 6
             return resp
+        single_lim = 25 if limit is None else max(1, int(limit))
         return _search_code_in_conn(
             root_p,
             conn,
@@ -1316,7 +1320,7 @@ def search_code(
             single,
             regex=regex,
             case_sensitive=case_sensitive,
-            limit=limit,
+            limit=single_lim,
         )
     finally:
         conn.close()

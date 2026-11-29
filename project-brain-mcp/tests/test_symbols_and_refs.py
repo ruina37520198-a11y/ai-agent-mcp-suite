@@ -625,6 +625,35 @@ class SymbolsAndRefsTests(unittest.TestCase):
         r_trunc = find_references(self.root, name_paths=many_q)
         self.assertEqual(r_trunc.get("truncated_queries"), 2)
 
+        # v0.7.1: explicit batch limit > 20 in search_code is honored across files, scope hint works, and overview sets truncated=True
+        for fidx in range(5):
+            lines = "\n".join(f"def fn_{fidx}_{i}(): return 'BATCH_HIT_TOKEN_{fidx}_{i}'" for i in range(6))
+            self._put(f"src/many_hits_{fidx}.py", lines + "\n")
+        many_syms = "\n".join(f"def sym_fn_{i}(): return {i}" for i in range(30))
+        self._put("src/many_syms.py", many_syms + "\n")
+        sc_big = search_code(self.root, queries=["BATCH_HIT_TOKEN_", "invalid-data"], limit=30)
+        self.assertEqual(sc_big["results"][0]["count"], 30)
+
+        r_scope = handle_message(
+            self.root,
+            {
+                "jsonrpc": "2.0",
+                "id": 71,
+                "method": "tools/call",
+                "params": {"name": "brain_search_code", "arguments": {"query": "BATCH_HIT_TOKEN_0_0", "scope": "src"}},
+            },
+        )
+        self.assertFalse(r_scope["result"]["isError"])
+        sc_scope_json = json.loads(r_scope["result"]["content"][0]["text"])
+        self.assertIn("relative_path", sc_scope_json.get("hint", ""))
+
+        ov_trunc = get_symbols_overview(self.root, "src/many_syms.py", limit=10)
+        self.assertEqual(ov_trunc["count"], 10)
+        self.assertEqual(ov_trunc["total"], 30)
+        self.assertTrue(ov_trunc.get("truncated"))
+        ov_full = get_symbols_overview(self.root, "src/many_syms.py", limit=50)
+        self.assertFalse(ov_full.get("truncated", False))
+
 
 if __name__ == "__main__":
     unittest.main()

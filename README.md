@@ -11,7 +11,7 @@ Both packages use **Python >= 3.10 standard library only** (`dependencies = []`)
 
 ---
 
-## Measured Benchmarks (`project-brain-mcp` v0.6.0)
+## Measured Benchmarks (`project-brain-mcp` v0.7.1)
 
 Real-world A/B evaluation using identical read-only prompts on the same model tier (`gemini-4-neon-high`), covering both **warm initialized repos with `.md` contracts** and **cold-start uninitialized external repos (SWE-bench Pro)**:
 
@@ -28,29 +28,30 @@ Real-world A/B evaluation using identical read-only prompts on the same model ti
 | Cache-read tokens | 12,047,193 | 792,896 | **892,366** | **-92.6%** |
 | Output + thinking tokens | 57,130 | 35,556 | **29,864** | **-47.7%** |
 
-### 2. Stress Test: Cold-Start Uninitialized External Repos (SWE-bench Pro, 24 Unseen Tasks R2–R4 vs Strong `git grep`)
+### 2. Stress Test: Cold-Start Uninitialized External Repos (SWE-bench Pro, 32 Unseen Tasks R2–R5 vs Strong `git grep`)
 
 Zero `.project-brain.json`, zero `.md` contracts, cold SQLite build included inside the timed run across Python, Go, JS, and TS/TSX repos (up to **15,124 files**, zero dirty files via `~/.cache/project-brain/repos/`):
 
-| Metric (24 Unseen Tasks, 48 Runs, v0.4–v0.6) | Strong `git grep` Control | **Project Brain (v0.4–v0.6)** | Delta |
+| Metric (32 Unseen Tasks, 64 Runs, v0.4–v0.7) | Strong `git grep` Control | **Project Brain (v0.4–v0.7)** | Delta |
 | --- | ---: | ---: | ---: |
-| Total wall-clock time | 5,347.0 s | **5,241.0 s** | **-106.0 s (-2.0%)** |
-| Agent turns | 422 | **372** | **-11.8%** |
-| Uncached input tokens | 2,595.9K | **2,415.1K** | **-7.0%** |
-| Cache-read tokens | 25.09M | **20.29M** | **-19.1%** |
-| Shell `run_command` calls | 434 | **226** | **-47.9%** |
-| Code gold-file recall / Precision | 86.7% / 90.7% | **87.8% / 94.0%** | **+1.1 pts / +3.3 pts** |
-| Peak cold MCP wait (9,354-file monorepo in v0.6) | — | **13.0 s** (down from 58s in v0.2) | **0 errors / 0 dirty dirs** |
+| Total wall-clock time | 6,955.0 s | **6,863.0 s** | **-92.0 s (-1.3%)** |
+| Agent turns | 577 | **498** | **-13.7%** |
+| Uncached input tokens | 3,372.4K | **3,126.6K** | **-7.3%** |
+| Cache-read tokens | 33.75M | **27.18M** | **-19.5%** |
+| Shell `run_command` calls | 574 | **274** | **-52.3% (-65.7% in v0.7)** |
+| Code gold-file recall / Precision | 86.0% / 90.1% | **86.8% / 92.7%** | **+0.8 pts / +2.6 pts** |
+| Peak cold MCP wait (5K–9K file repos in v0.6–v0.7) | — | **5–13.0 s** (down from 58s in v0.2) | **257 calls / 0 errors / 0 dirty** |
 
-### 3. Direct Query & Cold-Start Indexing Speed (SQLite WAL + Parallel I/O)
+### 3. Direct Query, RAM & Cold-Start Indexing Speed (SQLite WAL + Parallel I/O)
 
-| Operation | Before | **v0.6.0** | Speedup |
-| --- | ---: | ---: | ---: |
+| Operation | Before | **v0.7.x** | Speedup / RAM |
+| --- | ---: | ---: | --- |
 | Warm `brain_edit_brief` / `overview` / `docs` / `issues` (~2,885 files) | 536–1,751 ms (v0.1) | **2.0–13.5 ms** | **129x–320x** |
+| Compound `brain_code_graph` (`include_body+refs`, ~2,885 files) | — | **22.4 ms** | **328 KB peak / 25 KB retained** |
+| Streaming `brain_search_code` (1,549 source files, symbol-annotated) | — | **259.2 ms** | **3.4 MB peak / 0.1 MB retained** |
 | Cold-start index `ansible/ansible` (3,467 indexed files) | 22.63 s (v0.4) | **1.86–3.15 s** | **7.2x–12.2x** |
-| Cold-start index `element-hq/element-web` (1,637 indexed files) | 10.94 s (v0.4) | **2.34–3.04 s** | **3.6x–4.7x** |
 
-> Full 4-round (32-task) SWE-bench Pro evolution tables, warm vs cold breakdown, and per-task telemetry: **[`project-brain-mcp/docs/BENCHMARK.md`](./project-brain-mcp/docs/BENCHMARK.md)**
+> Full 5-round (32-unseen-task R2–R5) SWE-bench Pro evolution tables, warm vs cold breakdown, and per-task telemetry: **[`project-brain-mcp/docs/BENCHMARK.md`](./project-brain-mcp/docs/BENCHMARK.md)**
 
 ---
 

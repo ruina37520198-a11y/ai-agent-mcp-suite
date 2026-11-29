@@ -7,13 +7,14 @@ description: Query Project Brain MCP before editing files, researching codebases
 
 ## Core Workflow
 
-1. **Before modifying or researching files (one-shot brief)**:
-   - Call `brain_edit_brief(paths=[...], symbols=["Class.method"])` (or `project-brain brief <paths...>`) to get matching active contracts, cross-language dependencies, covering tests, open issues, target symbol bodies, and ranked cross-file callers in ONE call.
-2. **Fast, low-token symbol & reference navigation**:
-   - File outline: `brain_symbols_overview(path="...")` (compact outline by default; add `include_signature=True` only when needed).
-   - Batch symbol bodies: `brain_find_symbol(name_paths=["ClassA.m1", "ClassB.m2"], include_body=True)`.
-   - Cross-file callers & dynamic mocks: `brain_find_references(name_path="Class.method", definition_file="...")` (includes `patch.object`, `monkeypatch.setattr`, and `getattr` string refs).
-   - Cross-language API routes & callers: `brain_code_graph(query="/api/...", kind="api")` or `kind="auto"`.
+1. **Turn-1 primary entry points (pick immediately)**:
+   - Known files to edit/research: `brain_edit_brief(paths=[...], symbols=["Class.method"])` for contracts, dependencies, tests, issues, symbol bodies, and cross-file callers in ONE call.
+   - Known symbol / class / route: `brain_code_graph(queries=[...], include_body=True, include_refs=True)` for definitions + bodies + callers in ONE call.
+   - Non-symbol literal / regex / error string: `brain_search_code(query="..." or queries=[...], relative_path="...")` for symbol-annotated code search without shell grep.
+2. **Targeted follow-up navigation**:
+   - Large file outline: `brain_symbols_overview(path="...")` (compact outline by default; `truncated: true` if >80 symbols).
+   - Exact batch symbol bodies: `brain_find_symbol(name_paths=["ClassA.m1", "ClassB.m2"], include_body=True)`.
+   - Deep cross-file callers & dynamic mocks: `brain_find_references(name_path="Class.method", definition_file="...")` (includes `patch.object`, `monkeypatch.setattr`, `getattr`, and 2-hop barrel re-exports).
 3. **Search docs & issues without noise**:
    - Docs: `brain_search_docs(query="...", scope="active")`. Only use `scope="history"` when explicitly investigating old decisions.
    - Issues: `brain_issues(keywords=["topicA", "topicB"], status="open")` to OR-match multiple keywords in one call.

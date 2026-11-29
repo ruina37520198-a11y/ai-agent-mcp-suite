@@ -63,8 +63,8 @@ _BASE_TOOLS = [
     {
         "name": "brain_edit_brief",
         "description": (
-            "Call BEFORE editing or researching files. Returns path-matched custom contracts, doc excerpts, "
-            "recommended checks, Python/JS/TS/C#/Go/Rust code graph impact, covering tests, open issues, and active work claims. "
+            "[PRIMARY: Before editing/researching known files] Call BEFORE editing or researching files. "
+            "Returns path-matched contracts, doc excerpts, checks, cross-language code graph impact, covering tests, open issues, and active work claims. "
             "Pass optional `symbols` (e.g. ['MyClass.run']) to bundle target symbol bodies and ranked cross-file callers in ONE call. "
             "Note for subagents: built-in MCP-less research subagents cannot call brain_*; spawn MCP-enabled subagents instead."
         ),
@@ -91,9 +91,8 @@ _BASE_TOOLS = [
     {
         "name": "brain_code_graph",
         "description": (
-            "Query symbols (including constants/enums/interfaces/re-exports), reverse callers/importers, API routes <-> frontend callers, and covering tests. "
-            "Prefer `queries` array to batch-query multiple symbols/files in ONE call. "
-            "Pass `include_body=true` and/or `include_refs=true` for a 1-shot compound lookup (definitions + bodies + ranked cross-file callers in one round-trip)."
+            "[PRIMARY: Symbol / route / impact lookup] Start here whenever you know a symbol, class, method, constant, enum, interface, re-export, or API route name. "
+            "Pass `queries=[...]` with `include_body=true` and `include_refs=true` for a 1-shot compound lookup (definitions + source bodies + ranked cross-file callers in one round-trip)."
         ),
         "inputSchema": {
             "type": "object",
@@ -125,8 +124,8 @@ _BASE_TOOLS = [
     {
         "name": "brain_symbols_overview",
         "description": (
-            "Zero-LSP compact structural symbol outline (qualname, kind, line spans) for a file or folder before reading full code. "
-            "Pass include_signature=true only when full signatures or docstrings are needed."
+            "[FOLLOW-UP: Large file outline] Zero-LSP compact structural symbol outline (qualname, kind, line spans) for a known large file or folder before reading full code. "
+            "Sets truncated=true when symbols exceed limit. Pass include_signature=true only when full signatures or docstrings are needed."
         ),
         "inputSchema": {
             "type": "object",
@@ -146,8 +145,8 @@ _BASE_TOOLS = [
     {
         "name": "brain_find_symbol",
         "description": (
-            "Locate symbol definitions by name or Class.method / Class/method path, optionally returning only that symbol's source body lines. "
-            "Prefer `name_paths` array to batch-lookup multiple symbols in ONE call instead of repeated single calls."
+            "[FOLLOW-UP: Exact symbol body slice] Narrow follow-up to locate exact Class.method definitions/bodies (for Turn-1 discovery, prefer brain_code_graph with include_body=true). "
+            "Use `name_paths` array to batch-lookup multiple symbols in ONE call."
         ),
         "inputSchema": {
             "type": "object",
@@ -171,9 +170,8 @@ _BASE_TOOLS = [
     {
         "name": "brain_find_references",
         "description": (
-            "Find caller-qualified references/usages of one or more symbols across files, ranked by qualifier & import-graph confidence "
-            "(also catches dynamic string refs like patch.object/monkeypatch/getattr, Go/TS type refs, and JS/TS instanceof). "
-            "Prefer `name_paths` array to batch-lookup references for multiple symbols in ONE call."
+            "[FOLLOW-UP: Deep caller scan] Narrow follow-up for caller-qualified references with optional `definition_file` (for Turn-1 discovery, prefer brain_code_graph with include_refs=true). "
+            "Catches dynamic string refs (patch.object/monkeypatch/getattr), Go/TS types, JSX, and 2-hop barrel re-exports. Use `name_paths` for batch calls."
         ),
         "inputSchema": {
             "type": "object",
@@ -195,9 +193,9 @@ _BASE_TOOLS = [
     {
         "name": "brain_search_code",
         "description": (
-            "Low-RAM streaming literal or regex search across indexed source files (automatically skipping ignored/binary/locale dirs) "
-            "that annotates every hit with its enclosing symbol (`caller`, e.g. Class.method). "
-            "Use for error messages, event/socket strings, UI labels, config keys, or comments without falling back to shell grep."
+            "[PRIMARY: Literal / regex / error-string search] Start here when searching non-symbol text (error messages, event/socket strings, UI labels, config keys, or comments). "
+            "Low-RAM streaming search across indexed source files that annotates every hit with its enclosing `Class.method` caller. "
+            "Filter by folder/file with `relative_path` (not `scope`)."
         ),
         "inputSchema": {
             "type": "object",
@@ -212,7 +210,7 @@ _BASE_TOOLS = [
                 "case_sensitive": {"type": "boolean", "default": False},
                 "relative_path": {"type": "string", "default": "", "description": "Optional repo-relative file or folder scope."},
                 "lang": {"type": "string", "default": "", "description": "Optional extension filter (e.g. 'py', 'ts', 'tsx', 'go', 'js')."},
-                "limit": {"type": "integer", "default": 25},
+                "limit": {"type": "integer", "default": 25, "description": "Max hits per query (single default 25; batch default 20, explicit up to 100)."},
             },
             "required": [],
         },
@@ -513,7 +511,8 @@ def _dispatch_tool(root: Path, db_path: Path | None, name: str, args: dict[str, 
             ttl_sec=ttl_sec,
         )
     if name == "brain_search_code":
-        return search_code(
+        raw_lim = args.get("limit")
+        out = search_code(
             target_root,
             str(args.get("query", "")),
             queries=args.get("queries") or None,
@@ -521,10 +520,13 @@ def _dispatch_tool(root: Path, db_path: Path | None, name: str, args: dict[str, 
             case_sensitive=bool(args.get("case_sensitive", False)),
             relative_path=str(args.get("relative_path", "")),
             lang=str(args.get("lang", "")),
-            limit=int(args.get("limit", 25)),
+            limit=(int(raw_lim) if raw_lim is not None else None),
             db_path=target_db,
             ttl_sec=ttl_sec,
         )
+        if "scope" in args and not str(args.get("relative_path", "")).strip():
+            out["hint"] = "Ignored unsupported parameter 'scope'; pass 'relative_path' to filter by folder/file."
+        return out
     if name == "brain_search_docs":
         return search_docs(
             target_root,

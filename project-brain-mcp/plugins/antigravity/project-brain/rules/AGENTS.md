@@ -2,12 +2,15 @@
 
 When working inside any repository configured with `.project-brain.json` (or when `project-brain` MCP tools are available):
 
-1. **One-shot brief before editing or researching**: call `brain_edit_brief(paths=[...], symbols=[...])` before editing code or adding tests so you load matching active contracts, cross-language dependencies, covering tests, open issues, target symbol bodies, and ranked cross-file callers in a single call.
-2. **Use batch & compact tools**:
-   - Use `brain_symbols_overview(path=...)` first (compact outline by default; pass `include_signature=True` only when full signatures/docstrings are needed).
-   - Use `brain_find_symbol(name_paths=[...], include_body=True)` to inspect multiple symbols in one call instead of looping single calls.
-   - Use `brain_issues(keywords=[...], status="open")` to OR-match multiple topics in one call.
-   - Use `brain_find_references(name_path=..., definition_file=...)` for caller-qualified references (also catches dynamic string refs such as `patch.object`, `monkeypatch.setattr`, and `getattr`).
+1. **Turn-1 primary entry points (pick immediately without deliberating across 5 tools)**:
+   - Known files to edit/research: call `brain_edit_brief(paths=[...], symbols=[...])` to load active contracts, cross-language dependencies, covering tests, open issues, target symbol bodies, and ranked cross-file callers in one call.
+   - Known symbol / class / route: call `brain_code_graph(queries=[...], include_body=True, include_refs=True)` for definitions + source bodies + ranked cross-file callers in one call.
+   - Non-symbol literal / regex / error string / config key: call `brain_search_code(query="..." or queries=[...], relative_path="...")` to get symbol-annotated hits (`Class.method`) without shell grep.
+2. **Targeted follow-up tools (only when needed after Turn 1)**:
+   - `brain_symbols_overview(path=...)` for compact large-file outlines (`include_signature=True` only when full signatures/docstrings are needed).
+   - `brain_find_symbol(name_paths=[...], include_body=True)` for narrow batch symbol body slices.
+   - `brain_find_references(name_path=..., definition_file=...)` for deep caller scans (includes dynamic string refs like `patch.object`/`monkeypatch.setattr`/`getattr` and 2-hop barrel re-exports).
+   - `brain_issues(keywords=[...], status="open")` to OR-match multiple topics in one call.
 3. **Active docs first**: prefer `brain_search_docs(query="...", scope="active")` over manually scanning archived logs or stale drafts; only use `scope="history"` when tracing old decisions.
 4. **Subagents must inherit MCP**: in Antigravity, the built-in `research` subagent runs in a sandbox **without** local MCP servers (`project-brain` is unavailable to it). Whenever delegating codebase, contract, or impact research on a Project Brain repository, spawn an MCP-enabled subagent instead:
    - Use `invoke_subagent(TypeName="self", ...)`, `/swarm` workers, or `define_subagent(..., EnableMCPTools=True)` (with `EnableWriteTools=False` for read-only research) and tell it to start with `brain_edit_brief` / `brain_code_graph` / `brain_find_references` / `brain_search_docs`.
