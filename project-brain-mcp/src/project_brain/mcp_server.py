@@ -38,11 +38,11 @@ def _default_refresh_ttl() -> float:
 
 
 def _default_mcp_workers() -> int:
-    raw = os.environ.get("PROJECT_BRAIN_MCP_WORKERS", "4").strip()
+    raw = os.environ.get("PROJECT_BRAIN_MCP_WORKERS", "8").strip()
     try:
         return max(1, min(16, int(raw)))
     except ValueError:
-        return 4
+        return 8
 
 
 _MCP_REFRESH_TTL_SEC = _default_refresh_ttl()
@@ -611,8 +611,20 @@ def serve_stdio(root: Path | None = None, *, db_path: Path | None = None) -> int
             _write_message(stdout_buf, resp, mode)
 
     def _run_and_emit(msg_obj: dict[str, Any], mode: str) -> None:
-        resp = handle_message(root_p, msg_obj, db_path=db_path)
-        _emit(resp, mode)
+        try:
+            resp = handle_message(root_p, msg_obj, db_path=db_path)
+            _emit(resp, mode)
+        except Exception as exc:
+            mid = msg_obj.get("id")
+            if mid is not None:
+                _emit(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": mid,
+                        "error": {"code": -32603, "message": f"Internal error: {type(exc).__name__}"},
+                    },
+                    mode,
+                )
 
     pending: list[Future[None]] = []
     with ThreadPoolExecutor(max_workers=workers) as pool:

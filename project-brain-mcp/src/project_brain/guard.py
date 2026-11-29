@@ -45,7 +45,7 @@ def _git_changed_paths(root: Path, staged_only: bool = False) -> tuple[list[str]
     if staged_only:
         cmd.append("--cached")
     try:
-        res = subprocess.run(cmd, capture_output=True, timeout=10)
+        res = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
     except Exception as exc:
         return [], f"Failed to run git diff: {exc}"
     if res.returncode != 0:
@@ -62,7 +62,7 @@ def _git_changed_paths(root: Path, staged_only: bool = False) -> tuple[list[str]
 def _git_staged_bytes(root: Path, rel_posix: str) -> tuple[bytes | None, str | None]:
     cmd = ["git", "-c", "core.quotepath=false", "-C", str(root), "show", f":{rel_posix}"]
     try:
-        res = subprocess.run(cmd, capture_output=True, timeout=10)
+        res = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
     except Exception as exc:
         return None, f"Failed to run git show for '{rel_posix}': {exc}"
     if res.returncode != 0:
@@ -89,7 +89,7 @@ def audit_health(root: Path | str | None = None) -> dict[str, Any]:
                 errors.append(f"Contract '{cid}' references missing doc: {doc_rel}")
 
     tiers: dict[str, int] = {}
-    for rel, _full in _iter_repo_files(root_p, cfg):
+    for rel, _full, _mtime, _size in _iter_repo_files(root_p, cfg):
         if rel.casefold().endswith(".md"):
             t = classify_tier(rel, cfg)
             tiers[t] = tiers.get(t, 0) + 1

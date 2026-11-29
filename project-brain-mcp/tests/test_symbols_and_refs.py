@@ -398,6 +398,79 @@ class SymbolsAndRefsTests(unittest.TestCase):
         key_refs = refs_batch["results"][0]["references"]
         self.assertTrue(any(r["file_path"] == "web/errors.ts" and r["ref_kind"] == "type_ref" for r in key_refs))
 
+    def test_v050_go_vars_ts_interfaces_jsx_and_resolved_imports(self):
+        from project_brain.briefing import query_code_graph
+
+        # 1) Go unexported package-level var + CRLF imports + index reference
+        self._put(
+            "pkg/scan/windows.go",
+            'package scan\r\n\r\nimport (\r\n\t"fmt"\r\n)\r\n\r\n'
+            'var windowsReleases = map[string]string{"19045": "KB1"}\r\n'
+            'func Lookup(k string) string {\r\n\tfmt.Println(k)\r\n\treturn windowsReleases[k]\r\n}\r\n',
+        )
+        # 2) TS interface + methods, local type, typed export const, multiline React component, JSX refs, resolved JS/TS imports
+        self._put(
+            "web/types.ts",
+            "export interface EntityRestInterface {\n"
+            "  load(id: string): Promise<void>;\n"
+            "}\n"
+            "export const MailDetailsBlobTypeRef: TypeRef<string> = createRef();\n",
+        )
+        self._put(
+            "web/client.ts",
+            'import { EntityRestInterface, MailDetailsBlobTypeRef } from "./types.js";\n'
+            "type SubSelection = { start: number };\n"
+            "export class RestClient implements EntityRestInterface {\n"
+            "  load(id: string) { return fetchDetails(MailDetailsBlobTypeRef, id); }\n"
+            "}\n"
+            "export function ComposerBox(\n"
+            "  props: SubSelection\n"
+            ") {\n"
+            "  const ref = useRef<SubSelection>(props);\n"
+            "  return ref;\n"
+            "}\n",
+        )
+        self._put(
+            "web/page.tsx",
+            'import { ComposerBox } from "./client";\n'
+            "export function Page() {\n"
+            "  return <ComposerBox start={0} />;\n"
+            "}\n",
+        )
+
+        cg = query_code_graph(
+            self.root,
+            queries=["windowsReleases", "EntityRestInterface", "SubSelection", "MailDetailsBlobTypeRef", "ComposerBox"],
+        )
+        self.assertEqual(cg["count"], 5)
+        self.assertTrue(any(s["name"] == "windowsReleases" and s["kind"] == "go_var" for s in cg["results"][0]["symbols"]))
+        self.assertTrue(any(s["name"] == "EntityRestInterface" and s["kind"] == "ts_interface" for s in cg["results"][1]["symbols"]))
+        self.assertTrue(any(s["qualname"] == "EntityRestInterface.load" for s in cg["results"][1]["symbols"]))
+        self.assertTrue(any(s["name"] == "SubSelection" and s["kind"] == "ts_type" for s in cg["results"][2]["symbols"]))
+        self.assertTrue(any(s["name"] == "MailDetailsBlobTypeRef" and s["kind"] == "constant" for s in cg["results"][3]["symbols"]))
+        self.assertTrue(any(s["name"] == "ComposerBox" and s["kind"] == "js_function" for s in cg["results"][4]["symbols"]))
+
+        # Verify Go var ref, TS value/inherit/type refs, JSX ref, and resolved relative TS import confidence
+        r_go = find_references(self.root, "windowsReleases")
+        self.assertTrue(any(r["file_path"] == "pkg/scan/windows.go" and r["ref_kind"] == "value_ref" for r in r_go["references"]))
+
+        r_sub = find_references(self.root, "SubSelection")
+        self.assertTrue(any(r["ref_kind"] == "type_ref" for r in r_sub["references"]))
+        self.assertFalse(any(r["ref_kind"] == "jsx_ref" for r in r_sub["references"]))
+
+        r_jsx = find_references(self.root, "ComposerBox")
+        self.assertTrue(any(r["file_path"] == "web/page.tsx" and r["ref_kind"] == "jsx_ref" and r["confidence"] == "high" for r in r_jsx["references"]))
+
+        r_tr = find_references(self.root, "MailDetailsBlobTypeRef")
+        self.assertTrue(any(r["file_path"] == "web/client.ts" and r["confidence"] == "high" for r in r_tr["references"]))
+
+        r_if = find_references(self.root, "EntityRestInterface")
+        self.assertTrue(any(r["file_path"] == "web/client.ts" and r["ref_kind"] == "inherit" and r["confidence"] == "high" for r in r_if["references"]))
+
+        # Verify resolved JS/TS dependents edge
+        dep = query_code_graph(self.root, "web/types.ts", kind="dependents")
+        self.assertTrue(any(e["src_file"] == "web/client.ts" for e in dep["edges"]))
+
 
 if __name__ == "__main__":
     unittest.main()

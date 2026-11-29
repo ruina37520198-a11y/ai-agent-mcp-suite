@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -25,7 +26,7 @@ from project_brain.config import (
 # Multi-language symbol & dependency regex extractors
 PY_ROUTE_RE = re.compile(r"(/(?:api|v\d+|vt)/[A-Za-z0-9_./{}-]+)")
 
-JS_FUNC_RE = re.compile(r"(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(([^)]*)\)")
+JS_FUNC_RE = re.compile(r"(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*\(([^)]*)\)?")
 JS_CONST_FN_RE = re.compile(
     r"(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?(?:function(?:\s+[A-Za-z_$][A-Za-z0-9_$]*)?\s*\(([^)]*)\)|\(([^)]*)\)\s*=>)"
 )
@@ -33,11 +34,15 @@ JS_PROP_FN_RE = re.compile(
     r"^\s*([A-Za-z_$][A-Za-z0-9_$.]*)\.([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?(?:function(?:\s+[A-Za-z_$][A-Za-z0-9_$]*)?\s*\(([^)]*)\)|\(([^)]*)\)\s*=>)"
 )
 JS_CLASS_RE = re.compile(r"(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+([A-Za-z_$][A-Za-z0-9_$]*)")
+TS_INTERFACE_RE = re.compile(r"^\s*(?:export\s+)?(?:default\s+)?interface\s+([A-Za-z_$][A-Za-z0-9_$]*)")
+TS_TYPE_RE = re.compile(r"^\s*(?:export\s+)?type\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*=")
 JS_ENUM_RE = re.compile(r"(?:export\s+)?(?:const\s+)?enum\s+([A-Za-z_$][A-Za-z0-9_$]*)")
-JS_CONST_VAL_RE = re.compile(r"^\s*(?:export\s+)?const\s+([A-Z][A-Z0-9_]{2,})\s*=")
+JS_CONST_VAL_RE = re.compile(r"^\s*(?:export\s+)?const\s+([A-Z][A-Z0-9_]{2,})\s*(?::[^=]+)?=")
+JS_EXPORT_CONST_VAL_RE = re.compile(r"^\s*export\s+const\s+([A-Za-z_$][A-Za-z0-9_$]{2,})\s*(?::[^=]+)?=")
 PY_CONST_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{2,}$")
-GO_CONST_DECL_RE = re.compile(r"^[ \t]*(?:const|var)\s+([A-Z][A-Za-z0-9_]{2,})\b", re.MULTILINE)
-GO_BLOCK_CONST_RE = re.compile(r"^\t([A-Z][A-Za-z0-9_]{2,})\s*(?:=|[A-Za-z_])", re.MULTILINE)
+GO_CONST_DECL_RE = re.compile(r"^const\s+([A-Za-z_][A-Za-z0-9_]{2,})\b", re.MULTILINE)
+GO_VAR_DECL_RE = re.compile(r"^var\s+([A-Za-z_][A-Za-z0-9_]{2,})\b", re.MULTILINE)
+GO_BLOCK_ITEM_RE = re.compile(r"^\t([A-Za-z_][A-Za-z0-9_]{2,})\s*(?:=|[A-Za-z_*\[\]])", re.MULTILINE)
 JS_IMPORT_RE = re.compile(r"""(?:import\s+.*?\s+from\s+|require\s*\(\s*)['"]([^'"]+)['"]""")
 JS_API_CALL_RE = re.compile(r"""(?:fetch|axios\.[a-z]+|EventSource|WebSocket)\s*\(\s*[`'"]([^`'"]*?/(?:api|v\d+|vt)/[^`'"$?]+)""")
 JS_API_LIT_RE = re.compile(r"""[`'"](/(?:api|v\d+|vt)/[A-Za-z0-9_./${}-]+)[`'"]""")
@@ -51,7 +56,7 @@ CS_METHOD_RE = re.compile(r"^[ \t]*(?:public|protected|internal)[ \t]+(?:static[
 GO_PKG_RE = re.compile(r"^[ \t]*package\s+([A-Za-z_][A-Za-z0-9_]*)", re.MULTILINE)
 GO_TYPE_RE = re.compile(r"^[ \t]*type\s+([A-Za-z_][A-Za-z0-9_]*)[ \t]+(?:struct|interface)", re.MULTILINE)
 GO_FUNC_RE = re.compile(r"^[ \t]*func[ \t]+(?:\([^)]+\)[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)", re.MULTILINE)
-GO_IMPORT_RE = re.compile(r"""^[ \t]*(?:[A-Za-z_][A-Za-z0-9_]*[ \t]+)?"([^"]+)"[ \t]*$""", re.MULTILINE)
+GO_IMPORT_RE = re.compile(r"""^[ \t]*(?:import[ \t]+)?(?:[A-Za-z_.][A-Za-z0-9_]*[ \t]+)?"([^"]+)"[ \t]*\r?$""", re.MULTILINE)
 
 RS_MOD_RE = re.compile(r"^[ \t]*(?:pub[ \t]+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)", re.MULTILINE)
 RS_TYPE_RE = re.compile(r"^[ \t]*(?:pub[ \t]+)?(?:struct|enum|trait)\s+([A-Za-z_][A-Za-z0-9_]*)", re.MULTILINE)
@@ -180,7 +185,7 @@ def classify_tier(rel_posix: str, cfg: dict[str, Any]) -> str:
     return "code"
 
 
-def _iter_repo_files(root_p: Path, cfg: dict[str, Any]) -> list[tuple[str, Path]]:
+def _iter_repo_files(root_p: Path, cfg: dict[str, Any]) -> list[tuple[str, Path, int, int]]:
     idx_cfg = cfg.get("index", {})
     docs_cfg = cfg.get("docs", {})
     exclude_dirs = {str(d).casefold() for d in idx_cfg.get("exclude_dirs", [])}
@@ -197,7 +202,7 @@ def _iter_repo_files(root_p: Path, cfg: dict[str, Any]) -> list[tuple[str, Path]
     def _is_trusted_nested_dot_dir(cand_cf: str) -> bool:
         return any(cand_cf == sp or cand_cf.startswith(sp + "/") or sp.startswith(cand_cf + "/") for sp in trusted_subpaths)
 
-    found: list[tuple[str, Path]] = []
+    found: list[tuple[str, Path, int, int]] = []
 
     def _walk_dir(dp: Path, rel_dir: str) -> None:
         try:
@@ -249,7 +254,7 @@ def _iter_repo_files(root_p: Path, cfg: dict[str, Any]) -> list[tuple[str, Path]
                     continue
                 if st.st_size > max_bytes:
                     continue
-                found.append((rel, dp / name))
+                found.append((rel, dp / name, st.st_mtime_ns, st.st_size))
         for sub_dp, sub_rel in subdirs:
             _walk_dir(sub_dp, sub_rel)
 
@@ -335,17 +340,61 @@ def _init_schema(conn: sqlite3.Connection) -> None:
     )
 
 
-def _resolve_py_module_to_rel(root: Path, mod: str) -> str | None:
+_WEB_RESOLVE_EXTS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
+
+
+def _resolve_py_module_in_set(disk_set: set[str], mod: str, cache: dict[str, str | None]) -> str | None:
     if not mod:
         return None
-    parts = mod.split(".")
-    cand_py = root.joinpath(*parts).with_suffix(".py")
-    if cand_py.is_file():
-        return cand_py.relative_to(root).as_posix()
-    cand_init = root.joinpath(*parts, "__init__.py")
-    if cand_init.is_file():
-        return cand_init.relative_to(root).as_posix()
-    return None
+    if mod in cache:
+        return cache[mod]
+    base = mod.replace(".", "/")
+    resolved: str | None = None
+    for prefix in ("", "src/", "lib/"):
+        cand_py = f"{prefix}{base}.py"
+        if cand_py in disk_set:
+            resolved = cand_py
+            break
+        cand_init = f"{prefix}{base}/__init__.py"
+        if cand_init in disk_set:
+            resolved = cand_init
+            break
+    cache[mod] = resolved
+    return resolved
+
+
+def _resolve_web_import_in_set(disk_set: set[str], rel: str, spec: str) -> str:
+    if not spec.startswith(".") or not disk_set:
+        return spec
+    base_dir = rel.rsplit("/", 1)[0] if "/" in rel else ""
+    joined = f"{base_dir}/{spec}" if base_dir else spec
+    parts: list[str] = []
+    for seg in joined.split("/"):
+        if not seg or seg == ".":
+            continue
+        if seg == "..":
+            if parts:
+                parts.pop()
+        else:
+            parts.append(seg)
+    norm = "/".join(parts)
+    if norm in disk_set:
+        return norm
+    # TS ESM imports often write './Foo.js' pointing to './Foo.ts' or './Foo.tsx'
+    stem = norm
+    for ext in (".js", ".mjs", ".cjs", ".jsx"):
+        if norm.endswith(ext):
+            stem = norm[: -len(ext)]
+            break
+    for ext in _WEB_RESOLVE_EXTS:
+        cand = stem + ext
+        if cand in disk_set:
+            return cand
+    for ext in _WEB_RESOLVE_EXTS:
+        cand = f"{stem}/index{ext}"
+        if cand in disk_set:
+            return cand
+    return spec
 
 
 _BRACE_NEW_RE = re.compile(r"\bnew\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(|<|\[|\{)")
@@ -354,13 +403,23 @@ _BRACE_BARE_CALL_RE = re.compile(r"(?:^|[^.\w$])([A-Za-z_$][A-Za-z0-9_$]*)\s*\("
 _BRACE_QUAL_TYPE_RE = re.compile(r"\b([a-z_][A-Za-z0-9_]*)\s*\.\s*([A-Z][A-Za-z0-9_]{2,})\b(?!\s*\()")
 _GO_STRUCT_LIT_RE = re.compile(r"(?:^|[^.\w$])([A-Z][A-Za-z0-9_]{2,})\s*\{")
 _GO_FIELD_TYPE_RE = re.compile(r"^\s*[A-Za-z_][A-Za-z0-9_]*\s+\*?(?:\[\])?(?:([a-z_][A-Za-z0-9_]*)\.)?([A-Z][A-Za-z0-9_]{2,})\b")
-_TS_TYPE_ANNOT_RE = re.compile(r":\s*(?:readonly\s+)?(?:[A-Za-z_$][A-Za-z0-9_$]*\.)?([A-Z][A-Za-z0-9_]{2,})\b")
+_GO_INDEX_RE = re.compile(r"(?:^|[^.\w])([A-Za-z_][A-Za-z0-9_]{2,})\s*\[")
+_TS_TYPE_ANNOT_RE = re.compile(r"(?::\s*(?:readonly\s+)?|<|\||&|\bas\s+)\s*(?:[A-Za-z_$][A-Za-z0-9_$]*\.)?([A-Z][A-Za-z0-9_]{2,})\b")
+_TS_EXTENDS_IMPL_RE = re.compile(r"\b(?:extends|implements)\s+([A-Z][A-Za-z0-9_]{1,}(?:\s*,\s*[A-Z][A-Za-z0-9_]{1,})*)")
+_JSX_TAG_RE = re.compile(r"(?:^|[^\w$])<([A-Z][A-Za-z0-9_]{1,})(?=[\s/>])")
+_JS_UPPER_IDENT_RE = re.compile(r"(?:^|[^.\w$])([A-Z][A-Za-z0-9_]{3,})\b")
 _TYPE_REF_SKIP = frozenset({
     "String", "Number", "Boolean", "Object", "Array", "Promise", "Error", "Record",
     "Partial", "Required", "Readonly", "Pick", "Omit", "Map", "Set", "Date", "RegExp",
     "Uint8Array", "Buffer", "Function", "Symbol", "Void", "Any", "Never", "Unknown",
     "Context", "Duration", "Time", "Reader", "Writer", "Closer", "Testing",
     "True", "False", "None", "Null",
+    "React", "Component", "Fragment", "HTMLElement", "HTMLDivElement", "HTMLInputElement",
+    "HTMLButtonElement", "Window", "Document", "Console", "JSON", "Math", "Intl",
+    "BigInt", "Proxy", "Reflect", "WeakMap", "WeakSet", "ArrayBuffer", "DataView",
+    "Response", "Request", "Headers", "Event", "CustomEvent", "Node", "Element",
+    "Range", "Selection", "TypeError", "RangeError", "SyntaxError", "ReferenceError",
+    "URLSearchParams", "AbortController", "AbortSignal", "FormData", "Blob", "File",
 })
 _JS_METHOD_START_RE = re.compile(
     r"^\s*(?:(?:public|private|protected|static|async|override|readonly|get|set)\s+)*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>{}]*>)?\s*\("
@@ -521,28 +580,33 @@ def _extract_brace_lang_refs(
             refs.append(key)
 
     is_go = "go_type" in class_kinds
+    is_web = "js_class" in class_kinds
     for ln, line in enumerate(masked_lines, 1):
-        has_call_delim = "(" in line or "{" in line
-        if not has_call_delim and not extract_type_refs:
-            continue
+        has_call_delim = "(" in line or "{" in line or (is_go and "[" in line)
         has_upper = bool(_HAS_UPPER_RE.search(line))
-        if not has_call_delim and not has_upper:
+        if not has_call_delim and not (extract_type_refs and has_upper):
             continue
         caller, owner_cls = _enclosing(ln)
+        line_added: set[str] = set()
+
+        def _add_line(t_name: str, t_qual: str, r_kind: str) -> None:
+            _add(caller, t_name, t_qual, r_kind, ln)
+            line_added.add(t_name)
+
         if has_call_delim:
             if "new " in line:
                 for m in _BRACE_NEW_RE.finditer(line):
                     cls_n = m.group(1)
-                    _add(caller, cls_n, cls_n, "new", ln)
+                    _add_line(cls_n, cls_n, "new")
             attr_spans: list[tuple[int, int]] = []
             if "." in line:
                 for m in _BRACE_ATTR_CALL_RE.finditer(line):
                     obj, fn = m.group(1), m.group(2)
                     attr_spans.append(m.span())
                     if obj in ("this", "self") and owner_cls:
-                        _add(caller, fn, f"{owner_cls}.{fn}", "method_call", ln)
+                        _add_line(fn, f"{owner_cls}.{fn}", "method_call")
                     else:
-                        _add(caller, fn, f"{obj}.{fn}", "attr_call", ln)
+                        _add_line(fn, f"{obj}.{fn}", "attr_call")
             if "(" in line:
                 for m in _BRACE_BARE_CALL_RE.finditer(line):
                     pos = m.start(1)
@@ -550,37 +614,62 @@ def _extract_brace_lang_refs(
                         continue
                     fn = m.group(1)
                     if owner_cls and fn in class_methods.get(owner_cls, ()):
-                        _add(caller, fn, f"{owner_cls}.{fn}", "method_call", ln)
+                        _add_line(fn, f"{owner_cls}.{fn}", "method_call")
                     else:
-                        _add(caller, fn, fn, "call", ln)
+                        _add_line(fn, fn, "call")
+            if is_go and "[" in line:
+                for m in _GO_INDEX_RE.finditer(line):
+                    vn = m.group(1)
+                    if vn not in ("map", "make", "append", "delete", "chan", "interface", "struct", "func", "type", "case", "return"):
+                        _add_line(vn, vn, "value_ref")
         if extract_type_refs and has_upper:
             if "." in line:
                 for m in _BRACE_QUAL_TYPE_RE.finditer(line):
                     pkg_n, ty_n = m.group(1), m.group(2)
                     if ty_n not in _TYPE_REF_SKIP:
-                        _add(caller, ty_n, f"{pkg_n}.{ty_n}", "type_ref", ln)
+                        _add_line(ty_n, f"{pkg_n}.{ty_n}", "type_ref")
             if "instanceof" in line:
                 for m in _BRACE_INSTANCEOF_RE.finditer(line):
                     ty_n = m.group(1)
                     if ty_n not in _TYPE_REF_SKIP:
-                        _add(caller, ty_n, ty_n, "type_ref", ln)
+                        _add_line(ty_n, ty_n, "type_ref")
             if is_go:
                 if "{" in line:
                     for m in _GO_STRUCT_LIT_RE.finditer(line):
                         ty_n = m.group(1)
                         if ty_n not in _TYPE_REF_SKIP:
-                            _add(caller, ty_n, ty_n, "new", ln)
+                            _add_line(ty_n, ty_n, "new")
                 mf = _GO_FIELD_TYPE_RE.match(line)
                 if mf:
                     pkg_n, ty_n = mf.group(1), mf.group(2)
                     if ty_n not in _TYPE_REF_SKIP:
                         qual = f"{pkg_n}.{ty_n}" if pkg_n else ty_n
-                        _add(caller, ty_n, qual, "type_ref", ln)
-            elif ":" in line:
-                for m in _TS_TYPE_ANNOT_RE.finditer(line):
-                    ty_n = m.group(1)
-                    if ty_n not in _TYPE_REF_SKIP:
-                        _add(caller, ty_n, ty_n, "type_ref", ln)
+                        _add_line(ty_n, qual, "type_ref")
+            else:
+                if is_web:
+                    if "<" in line:
+                        for m in _JSX_TAG_RE.finditer(line):
+                            comp = m.group(1)
+                            if comp not in _TYPE_REF_SKIP:
+                                _add_line(comp, comp, "jsx_ref")
+                    if "extends " in line or "implements " in line:
+                        for m in _TS_EXTENDS_IMPL_RE.finditer(line):
+                            for base in m.group(1).split(","):
+                                bn = base.strip()
+                                if bn and bn not in _TYPE_REF_SKIP:
+                                    _add_line(bn, bn, "inherit")
+                if ":" in line or "<" in line or "|" in line or "&" in line or " as " in line:
+                    for m in _TS_TYPE_ANNOT_RE.finditer(line):
+                        ty_n = m.group(1)
+                        if ty_n not in _TYPE_REF_SKIP and ty_n not in line_added:
+                            _add_line(ty_n, ty_n, "type_ref")
+                if is_web:
+                    is_imp_line = line.lstrip().startswith("import ")
+                    r_kind = "import_ref" if is_imp_line else "value_ref"
+                    for m in _JS_UPPER_IDENT_RE.finditer(line):
+                        ident = m.group(1)
+                        if ident not in _TYPE_REF_SKIP and ident not in line_added:
+                            _add_line(ident, ident, r_kind)
     return refs
 
 
@@ -702,7 +791,14 @@ def _extract_python_refs(tree: ast.AST, aliases: dict[str, str]) -> list[tuple]:
     return refs
 
 
-def _parse_python(root: Path, rel: str, text: str) -> tuple[list[tuple], list[tuple], list[tuple], str]:
+def _parse_python(
+    root: Path,
+    rel: str,
+    text: str,
+    *,
+    disk_set: set[str] | None = None,
+    py_mod_cache: dict[str, str | None] | None = None,
+) -> tuple[list[tuple], list[tuple], list[tuple], str]:
     symbols: list[tuple] = []
     edges: list[tuple] = []
     title = ""
@@ -715,9 +811,31 @@ def _parse_python(root: Path, rel: str, text: str) -> tuple[list[tuple], list[tu
     if mod_doc:
         title = mod_doc.splitlines()[0][:180]
 
-    is_test_file = rel.startswith("tests/") or Path(rel).name.startswith("test_")
+    is_test_file = rel.startswith("tests/") or rel.startswith("test/") or Path(rel).name.startswith("test_")
     imported_files: list[tuple[str, int]] = []
     aliases: dict[str, str] = {}
+    mod_cache = py_mod_cache if py_mod_cache is not None else {}
+
+    def _resolve_mod(mod: str) -> str | None:
+        if disk_set is not None:
+            return _resolve_py_module_in_set(disk_set, mod, mod_cache)
+        if not mod:
+            return None
+        if mod in mod_cache:
+            return mod_cache[mod]
+        parts = mod.split(".")
+        resolved: str | None = None
+        for prefix in ((), ("src",), ("lib",)):
+            cand_py = root.joinpath(*prefix, *parts).with_suffix(".py")
+            if cand_py.is_file():
+                resolved = cand_py.relative_to(root).as_posix()
+                break
+            cand_init = root.joinpath(*prefix, *parts, "__init__.py")
+            if cand_init.is_file():
+                resolved = cand_init.relative_to(root).as_posix()
+                break
+        mod_cache[mod] = resolved
+        return resolved
 
     for node in tree.body:
         if isinstance(node, ast.ClassDef):
@@ -738,49 +856,174 @@ def _parse_python(root: Path, rel: str, text: str) -> tuple[list[tuple], list[tu
                     symbols.append((tgt.id, tgt.id, "constant", node.lineno, getattr(node, "end_lineno", node.lineno), f"{tgt.id} = ...", ""))
         elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and PY_CONST_NAME_RE.match(node.target.id):
             symbols.append((node.target.id, node.target.id, "constant", node.lineno, getattr(node, "end_lineno", node.lineno), f"{node.target.id}: ...", ""))
-
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
+        elif isinstance(node, ast.Import):
             for alias in node.names:
                 local = alias.asname or alias.name.split(".")[0]
                 aliases[local] = alias.name
-                resolved = _resolve_py_module_to_rel(root, alias.name)
-                target = resolved or alias.name
-                edges.append((target, "import", node.lineno))
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name != "*":
+                    local = alias.asname or alias.name
+                    aliases[local] = alias.name
+
+    # Single-pass AST visitor extracts imports, API routes, and caller-qualified refs together
+    refs: list[tuple] = []
+    seen_refs: set[tuple] = set()
+    check_routes = ("/api/" in text) or ("/vt/" in text) or ("/v1/" in text) or ("/v2/" in text)
+
+    def _add_ref(caller: str, t_name: str, t_qual: str, r_kind: str, ln: int) -> None:
+        if not t_name or len(t_name) < 2 or t_name in _REF_SKIP_NAMES:
+            return
+        key = (caller, t_name, t_qual, r_kind, ln)
+        if key not in seen_refs:
+            seen_refs.add(key)
+            refs.append(key)
+
+    def _expr_tail(node: ast.AST) -> tuple[str, str] | None:
+        if isinstance(node, ast.Name):
+            n = node.id
+            return n, aliases.get(n, n)
+        if isinstance(node, ast.Attribute):
+            base = _expr_tail(node.value)
+            if base:
+                return node.attr, f"{base[1]}.{node.attr}"
+            return node.attr, node.attr
+        return None
+
+    class _Visitor(ast.NodeVisitor):
+        def __init__(self) -> None:
+            self.scope_stack: list[str] = ["<module>"]
+            self.class_stack: list[str] = []
+
+        @property
+        def caller(self) -> str:
+            return self.scope_stack[-1]
+
+        def visit_Import(self, node: ast.Import) -> None:
+            for alias in node.names:
+                local = alias.asname or alias.name.split(".")[0]
+                aliases[local] = alias.name
+                resolved = _resolve_mod(alias.name)
+                edges.append((resolved or alias.name, "import", node.lineno))
                 if resolved:
                     imported_files.append((resolved, node.lineno))
-        elif isinstance(node, ast.ImportFrom):
+
+        def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
             mod = node.module or ""
             for alias in node.names:
                 if alias.name != "*":
                     local = alias.asname or alias.name
                     aliases[local] = alias.name
-            resolved = _resolve_py_module_to_rel(root, mod)
-            target = resolved or mod or "."
-            edges.append((target, "from_import", node.lineno))
+                    qual = f"{mod}.{alias.name}" if mod else alias.name
+                    _add_ref(self.caller, alias.name, qual, "import_ref", node.lineno)
+            resolved = _resolve_mod(mod)
+            edges.append((resolved or mod or ".", "from_import", node.lineno))
             if resolved:
                 imported_files.append((resolved, node.lineno))
-        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-            val = node.value
-            if val.startswith(("/api/", "/vt/", "/v1/", "/v2/")):
-                for m in PY_ROUTE_RE.finditer(val):
+
+        def visit_Constant(self, node: ast.Constant) -> None:
+            if check_routes and isinstance(node.value, str) and node.value.startswith(("/api/", "/vt/", "/v1/", "/v2/")):
+                for m in PY_ROUTE_RE.finditer(node.value):
                     edges.append((m.group(1), "api_route", node.lineno))
+
+        def visit_ClassDef(self, node: ast.ClassDef) -> None:
+            for dec in node.decorator_list:
+                self.visit(dec)
+                info = _expr_tail(dec.func if isinstance(dec, ast.Call) else dec)
+                if info:
+                    _add_ref(self.caller, info[0], info[1], "decorator", getattr(dec, "lineno", node.lineno))
+            for base in node.bases:
+                info = _expr_tail(base)
+                if info:
+                    _add_ref(self.caller, info[0], info[1], "inherit", getattr(base, "lineno", node.lineno))
+            self.class_stack.append(node.name)
+            self.scope_stack.append(node.name)
+            for item in node.body:
+                self.visit(item)
+            self.scope_stack.pop()
+            self.class_stack.pop()
+
+        def _visit_fn(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+            for dec in node.decorator_list:
+                self.visit(dec)
+                info = _expr_tail(dec.func if isinstance(dec, ast.Call) else dec)
+                if info:
+                    _add_ref(self.caller, info[0], info[1], "decorator", getattr(dec, "lineno", node.lineno))
+            qn = f"{self.class_stack[-1]}.{node.name}" if self.class_stack and self.caller == self.class_stack[-1] else node.name
+            self.scope_stack.append(qn)
+            for item in node.body:
+                self.visit(item)
+            self.scope_stack.pop()
+
+        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+            self._visit_fn(node)
+
+        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+            self._visit_fn(node)
+
+        def visit_Call(self, node: ast.Call) -> None:
+            fn = node.func
+            call_leaf = ""
+            if isinstance(fn, ast.Name):
+                call_leaf = fn.id
+                _add_ref(self.caller, fn.id, aliases.get(fn.id, fn.id), "call", node.lineno)
+            elif isinstance(fn, ast.Attribute):
+                call_leaf = fn.attr
+                if isinstance(fn.value, ast.Name):
+                    obj = fn.value.id
+                    if obj in ("self", "cls") and self.class_stack:
+                        _add_ref(self.caller, fn.attr, f"{self.class_stack[-1]}.{fn.attr}", "method_call", node.lineno)
+                    else:
+                        mapped = aliases.get(obj, obj)
+                        _add_ref(self.caller, fn.attr, f"{mapped}.{fn.attr}", "attr_call", node.lineno)
+                else:
+                    _add_ref(self.caller, fn.attr, fn.attr, "attr_call", node.lineno)
+
+            if call_leaf in ("object", "setattr", "delattr", "getattr", "hasattr"):
+                is_dynamic_helper = (
+                    (isinstance(fn, ast.Name) and call_leaf in ("getattr", "setattr", "hasattr", "delattr"))
+                    or (isinstance(fn, ast.Attribute) and call_leaf in ("object", "setattr", "delattr"))
+                )
+                if is_dynamic_helper:
+                    attr_node: ast.AST | None = node.args[1] if len(node.args) >= 2 else None
+                    if attr_node is None:
+                        for kw in node.keywords:
+                            if kw.arg in ("attribute", "name"):
+                                attr_node = kw.value
+                                break
+                    if isinstance(attr_node, ast.Constant) and isinstance(attr_node.value, str):
+                        attr_name = attr_node.value.strip()
+                        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", attr_name):
+                            obj_info = _expr_tail(node.args[0]) if node.args else None
+                            qual = f"{obj_info[1]}.{attr_name}" if obj_info else attr_name
+                            _add_ref(self.caller, attr_name, qual, "dynamic_attr", node.lineno)
+            self.generic_visit(node)
+
+    _Visitor().visit(tree)
 
     if is_test_file:
         for target_rel, ln in imported_files:
             edges.append((target_rel, "test_covers", ln))
 
-    refs = _extract_python_refs(tree, aliases)
     return symbols, edges, refs, title
 
 
-def _parse_web(rel: str, text: str) -> tuple[list[tuple], list[tuple], list[tuple], str]:
+_TS_IFACE_METHOD_RE = re.compile(r"^\s*(?:readonly\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>{}]*>)?\s*\(([^)]*)\)")
+
+
+def _parse_web(
+    rel: str,
+    text: str,
+    *,
+    disk_set: set[str] | None = None,
+) -> tuple[list[tuple], list[tuple], list[tuple], str]:
     symbols: list[tuple] = []
     edges: list[tuple] = []
     title = Path(rel).name
     lines = text.splitlines()
     masked = _strip_brace_comments_and_strings(lines)
     class_spans: list[tuple[str, int, int]] = []
+    interface_spans: list[tuple[str, int, int]] = []
 
     for idx, line in enumerate(lines, 1):
         if not line or line.isspace():
@@ -791,30 +1034,44 @@ def _parse_web(rel: str, text: str) -> tuple[list[tuple], list[tuple], list[tupl
                 end_ln = _find_brace_end_line(masked, idx)
                 symbols.append((m.group(1), m.group(1), "js_function", idx, end_ln, f"function {m.group(1)}({m.group(2).strip()})", ""))
         if "=" in line:
+            matched_fn = False
             if "=>" in line or "function" in line:
                 m2 = JS_CONST_FN_RE.search(line)
                 if m2:
+                    matched_fn = True
                     params = (m2.group(2) if m2.group(2) is not None else (m2.group(3) or "")).strip()
                     end_ln = _find_brace_end_line(masked, idx)
                     symbols.append((m2.group(1), m2.group(1), "js_function", idx, end_ln, f"const {m2.group(1)} = ({params}) =>", ""))
                 elif "." in line:
                     mp = JS_PROP_FN_RE.match(line)
                     if mp and mp.group(2) not in _REF_SKIP_NAMES:
+                        matched_fn = True
                         owner_raw, fn_name = mp.group(1), mp.group(2)
                         params = (mp.group(3) if mp.group(3) is not None else (mp.group(4) or "")).strip()
                         qn = fn_name if owner_raw in ("exports", "module.exports") else f"{owner_raw}.{fn_name}"
                         end_ln = _find_brace_end_line(masked, idx)
                         symbols.append((fn_name, qn, "js_function", idx, end_ln, f"{qn}({params})", ""))
-            elif "const " in line:
-                mcv = JS_CONST_VAL_RE.match(line)
+            if not matched_fn and "const " in line:
+                mcv = JS_CONST_VAL_RE.match(line) or (JS_EXPORT_CONST_VAL_RE.match(line) if "export " in line else None)
                 if mcv:
                     symbols.append((mcv.group(1), mcv.group(1), "constant", idx, idx, f"const {mcv.group(1)}", ""))
+            if "type " in line:
+                mt = TS_TYPE_RE.match(line)
+                if mt:
+                    end_ln = _find_brace_end_line(masked, idx) if "{" in masked[idx - 1] else idx
+                    symbols.append((mt.group(1), mt.group(1), "ts_type", idx, end_ln, f"type {mt.group(1)}", ""))
         if "class " in line:
             mc = JS_CLASS_RE.search(line)
             if mc:
                 end_ln = _find_brace_end_line(masked, idx)
                 symbols.append((mc.group(1), mc.group(1), "js_class", idx, end_ln, f"class {mc.group(1)}", ""))
                 class_spans.append((mc.group(1), idx, end_ln))
+        if "interface " in line:
+            mi_if = TS_INTERFACE_RE.match(line)
+            if mi_if:
+                end_ln = _find_brace_end_line(masked, idx)
+                symbols.append((mi_if.group(1), mi_if.group(1), "ts_interface", idx, end_ln, f"interface {mi_if.group(1)}", ""))
+                interface_spans.append((mi_if.group(1), idx, end_ln))
         if "enum " in line:
             me = JS_ENUM_RE.search(line)
             if me:
@@ -822,7 +1079,9 @@ def _parse_web(rel: str, text: str) -> tuple[list[tuple], list[tuple], list[tupl
                 symbols.append((me.group(1), me.group(1), "js_enum", idx, end_ln, f"enum {me.group(1)}", ""))
         if "from " in line or "require(" in line or "require (" in line:
             for mi in JS_IMPORT_RE.finditer(line):
-                edges.append((mi.group(1), "js_import", idx))
+                spec = mi.group(1)
+                resolved = _resolve_web_import_in_set(disk_set, rel, spec) if disk_set else spec
+                edges.append((resolved, "js_import", idx))
         if "/api/" in line or "/vt/" in line or "/v1/" in line or "/v2/" in line:
             for ma in JS_API_CALL_RE.finditer(line):
                 edges.append((ma.group(1).split("?")[0], "api_call", idx))
@@ -845,7 +1104,19 @@ def _parse_web(rel: str, text: str) -> tuple[list[tuple], list[tuple], list[tupl
             else:
                 ln += 1
 
-    refs = _extract_brace_lang_refs(masked, symbols, class_kinds=("js_class",), method_kinds=("js_method",), extract_type_refs=True)
+    for iface_name, i_start, i_end in interface_spans:
+        max_ln = min(i_end, len(lines))
+        for ln in range(i_start + 1, max_ln):
+            mline = masked[ln - 1]
+            if "(" not in mline:
+                continue
+            mim = _TS_IFACE_METHOD_RE.match(lines[ln - 1])
+            if mim and mim.group(1) not in _REF_SKIP_NAMES:
+                m_name = mim.group(1)
+                m_params = " ".join(mim.group(2).split())[:100]
+                symbols.append((m_name, f"{iface_name}.{m_name}", "js_method", ln, ln, f"{m_name}({m_params})", ""))
+
+    refs = _extract_brace_lang_refs(masked, symbols, class_kinds=("js_class", "ts_interface"), method_kinds=("js_method",), extract_type_refs=True)
     return symbols, edges, refs, title
 
 
@@ -903,19 +1174,42 @@ def _parse_go(rel: str, text: str) -> tuple[list[tuple], list[tuple], list[tuple
         ln = text[: m.start()].count("\n") + 1
         end_ln = _find_brace_end_line(masked, ln)
         symbols.append((m.group(1), f"{pkg}.{m.group(1)}", "go_func", ln, end_ln, f"func {m.group(1)}({m.group(2).strip()})", ""))
-    seen_consts: set[str] = set()
+
+    # Extract top-level Go const / var declarations (both exported & unexported, single-line & grouped blocks)
+    seen_decls: set[str] = set()
     for m in GO_CONST_DECL_RE.finditer(text):
         cname = m.group(1)
-        if cname not in seen_consts:
-            seen_consts.add(cname)
+        if cname != "_" and cname not in seen_decls:
+            seen_decls.add(cname)
             ln = text[: m.start()].count("\n") + 1
             symbols.append((cname, f"{pkg}.{cname}", "go_const", ln, ln, f"const {cname}", ""))
-    for m in GO_BLOCK_CONST_RE.finditer(text):
-        cname = m.group(1)
-        if cname not in seen_consts:
-            seen_consts.add(cname)
+    for m in GO_VAR_DECL_RE.finditer(text):
+        vname = m.group(1)
+        if vname != "_" and vname not in seen_decls:
+            seen_decls.add(vname)
             ln = text[: m.start()].count("\n") + 1
-            symbols.append((cname, f"{pkg}.{cname}", "go_const", ln, ln, f"const {cname}", ""))
+            end_ln = _find_brace_end_line(masked, ln) if "{" in masked[ln - 1] else ln
+            symbols.append((vname, f"{pkg}.{vname}", "go_var", ln, end_ln, f"var {vname}", ""))
+
+    block_kind: str | None = None
+    for idx, line in enumerate(masked, 1):
+        if block_kind is None:
+            if line.startswith("const (") or line.startswith("const("):
+                block_kind = "go_const"
+            elif line.startswith("var (") or line.startswith("var("):
+                block_kind = "go_var"
+        else:
+            if line.startswith(")"):
+                block_kind = None
+                continue
+            mb = GO_BLOCK_ITEM_RE.match(line)
+            if mb:
+                dname = mb.group(1)
+                if dname != "_" and dname not in seen_decls:
+                    seen_decls.add(dname)
+                    kw = "const" if block_kind == "go_const" else "var"
+                    symbols.append((dname, f"{pkg}.{dname}", block_kind, idx, idx, f"{kw} {dname}", ""))
+
     refs = _extract_brace_lang_refs(masked, symbols, class_kinds=("go_type",), method_kinds=("go_func",), extract_type_refs=True)
     return symbols, edges, refs, pkg
 
@@ -1109,12 +1403,83 @@ def build_or_update_index(
             for row in conn.execute("SELECT path, mtime_ns, size_bytes FROM files").fetchall()
         }
         disk_files = _iter_repo_files(root_p, cfg)
-        disk_map = {rel: full for rel, full in disk_files}
+        disk_set = {rel for rel, _, _, _ in disk_files}
+        py_mod_cache: dict[str, str | None] = {}
         issue_id_re = re.compile(str(cfg.get("issues", {}).get("id_regex", r"(?:ISSUE|BUG|TASK)-\d+")))
 
-        removed = sorted(set(existing) - set(disk_map))
-        updated = 0
+        removed = sorted(set(existing) - disk_set)
+        to_update: list[tuple[str, Path, int, int, bool]] = []
         unchanged = 0
+        for rel, full, mtime_ns, size_bytes in disk_files:
+            prev = existing.get(rel)
+            if not force and prev == (mtime_ns, size_bytes):
+                unchanged += 1
+                continue
+            to_update.append((rel, full, mtime_ns, size_bytes, prev is not None))
+
+        is_fresh = (not existing) or force
+        if is_fresh and len(to_update) >= 16:
+            conn.execute("PRAGMA synchronous=OFF")
+            conn.execute("PRAGMA temp_store=MEMORY")
+            conn.execute("PRAGMA cache_size=-32000")
+
+        def _read_raw(item: tuple[str, Path, int, int, bool]) -> tuple[str, Path, int, int, bool, bytes | None]:
+            rel_i, full_i, mtime_i, size_i, had_prev = item
+            try:
+                return rel_i, full_i, mtime_i, size_i, had_prev, full_i.read_bytes()
+            except OSError:
+                return rel_i, full_i, mtime_i, size_i, had_prev, None
+
+        updated = 0
+        sym_batch: list[tuple] = []
+        edge_batch: list[tuple] = []
+        ref_batch: list[tuple] = []
+        file_batch: list[tuple] = []
+        doc_sec_batch: list[tuple] = []
+        fts_batch: list[tuple] = []
+        issue_batch: list[tuple] = []
+
+        def _flush_batches() -> None:
+            if sym_batch:
+                conn.executemany(
+                    "INSERT INTO symbols(file_path, name, qualname, kind, lineno, end_lineno, signature, doc_summary) VALUES (?,?,?,?,?,?,?,?)",
+                    sym_batch,
+                )
+                sym_batch.clear()
+            if edge_batch:
+                conn.executemany(
+                    "INSERT INTO edges(src_file, dst_target, kind, lineno) VALUES (?,?,?,?)",
+                    edge_batch,
+                )
+                edge_batch.clear()
+            if ref_batch:
+                conn.executemany(
+                    "INSERT INTO symbol_refs(src_file, caller_qualname, target_name, target_qual, ref_kind, lineno) VALUES (?,?,?,?,?,?)",
+                    ref_batch,
+                )
+                ref_batch.clear()
+            if doc_sec_batch:
+                conn.executemany(
+                    "INSERT INTO doc_sections(file_path, tier, heading, lineno, body, sha256) VALUES (?,?,?,?,?,?)",
+                    doc_sec_batch,
+                )
+                doc_sec_batch.clear()
+            if fts_batch:
+                conn.executemany("INSERT INTO docs_fts(path, tier, heading, body) VALUES (?,?,?,?)", fts_batch)
+                conn.executemany("INSERT INTO docs_tok_fts(path, tier, heading, body) VALUES (?,?,?,?)", fts_batch)
+                fts_batch.clear()
+            if issue_batch:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO issues(issue_id, title, status, category, next_step, body, source_file, lineno) VALUES (?,?,?,?,?,?,?,?)",
+                    issue_batch,
+                )
+                issue_batch.clear()
+            if file_batch:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO files(path, lang, size_bytes, mtime_ns, sha256, tier, title) VALUES (?,?,?,?,?,?,?)",
+                    file_batch,
+                )
+                file_batch.clear()
 
         with conn:
             for rel in removed:
@@ -1127,77 +1492,99 @@ def build_or_update_index(
                 conn.execute("DELETE FROM docs_tok_fts WHERE path=?", (rel,))
                 conn.execute("DELETE FROM issues WHERE source_file=?", (rel,))
 
-            for rel, full in disk_files:
-                try:
-                    st = full.stat()
-                except OSError:
-                    continue
-                prev = existing.get(rel)
-                if not force and prev == (st.st_mtime_ns, st.st_size):
-                    unchanged += 1
-                    continue
-                try:
-                    raw = full.read_bytes()
-                except OSError:
-                    continue
+            chunk_size = 256
+            use_pool = len(to_update) >= 16
+            executor = ThreadPoolExecutor(max_workers=min(12, len(to_update))) if use_pool else None
+            try:
+                for start in range(0, len(to_update), chunk_size):
+                    chunk = to_update[start : start + chunk_size]
+                    loaded = list(executor.map(_read_raw, chunk)) if executor else [_read_raw(x) for x in chunk]
+                    for rel, full, mtime_ns, size_bytes, had_prev, raw in loaded:
+                        if raw is None:
+                            continue
+                        ext = full.suffix.casefold()
+                        sha = hashlib.sha256(raw).hexdigest() if ext == ".md" else f"{mtime_ns:x}:{size_bytes:x}"
+                        text = raw.decode("utf-8-sig", errors="replace")
+                        tier = classify_tier(rel, cfg)
+                        lang = ext.lstrip(".")
 
-                sha = hashlib.sha256(raw).hexdigest()
-                text = raw.decode("utf-8-sig", errors="replace")
-                ext = full.suffix.casefold()
-                tier = classify_tier(rel, cfg)
-                lang = ext.lstrip(".")
+                        if had_prev:
+                            if ext == ".md":
+                                conn.execute("DELETE FROM doc_sections WHERE file_path=?", (rel,))
+                                conn.execute("DELETE FROM docs_fts WHERE path=?", (rel,))
+                                conn.execute("DELETE FROM docs_tok_fts WHERE path=?", (rel,))
+                                conn.execute("DELETE FROM issues WHERE source_file=?", (rel,))
+                            else:
+                                conn.execute("DELETE FROM symbols WHERE file_path=?", (rel,))
+                                conn.execute("DELETE FROM edges WHERE src_file=?", (rel,))
+                                conn.execute("DELETE FROM symbol_refs WHERE src_file=?", (rel,))
 
-                if prev is not None:
-                    if ext == ".md":
-                        conn.execute("DELETE FROM doc_sections WHERE file_path=?", (rel,))
-                        conn.execute("DELETE FROM docs_fts WHERE path=?", (rel,))
-                        conn.execute("DELETE FROM docs_tok_fts WHERE path=?", (rel,))
-                        conn.execute("DELETE FROM issues WHERE source_file=?", (rel,))
-                    else:
-                        conn.execute("DELETE FROM symbols WHERE file_path=?", (rel,))
-                        conn.execute("DELETE FROM edges WHERE src_file=?", (rel,))
-                        conn.execute("DELETE FROM symbol_refs WHERE src_file=?", (rel,))
+                        title = ""
+                        if ext == ".py":
+                            syms, eds, refs, title = _parse_python(
+                                root_p, rel, text, disk_set=disk_set, py_mod_cache=py_mod_cache
+                            )
+                            if syms:
+                                sym_batch.extend((rel, *s) for s in syms)
+                            if eds:
+                                edge_batch.extend((rel, *e) for e in eds)
+                            if refs:
+                                ref_batch.extend((rel, *r) for r in refs)
+                        elif ext in (".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".html", ".vue"):
+                            syms, eds, refs, title = _parse_web(rel, text, disk_set=disk_set)
+                            if syms:
+                                sym_batch.extend((rel, *s) for s in syms)
+                            if eds:
+                                edge_batch.extend((rel, *e) for e in eds)
+                            if refs:
+                                ref_batch.extend((rel, *r) for r in refs)
+                        elif ext == ".cs":
+                            syms, eds, refs, title = _parse_csharp(rel, text)
+                            if syms:
+                                sym_batch.extend((rel, *s) for s in syms)
+                            if eds:
+                                edge_batch.extend((rel, *e) for e in eds)
+                            if refs:
+                                ref_batch.extend((rel, *r) for r in refs)
+                        elif ext == ".go":
+                            syms, eds, refs, title = _parse_go(rel, text)
+                            if syms:
+                                sym_batch.extend((rel, *s) for s in syms)
+                            if eds:
+                                edge_batch.extend((rel, *e) for e in eds)
+                            if refs:
+                                ref_batch.extend((rel, *r) for r in refs)
+                        elif ext == ".rs":
+                            syms, eds, refs, title = _parse_rust(rel, text)
+                            if syms:
+                                sym_batch.extend((rel, *s) for s in syms)
+                            if eds:
+                                edge_batch.extend((rel, *e) for e in eds)
+                            if refs:
+                                ref_batch.extend((rel, *r) for r in refs)
+                        elif ext in (".json", ".toml", ".yaml", ".yml"):
+                            syms, eds, title = _parse_config_doc(rel, ext, text)
+                            if syms:
+                                sym_batch.extend((rel, *s) for s in syms)
+                            if eds:
+                                edge_batch.extend((rel, *e) for e in eds)
+                        elif ext == ".md":
+                            secs, iss, title = _parse_markdown(rel, tier, text, sha, issue_id_re)
+                            if secs:
+                                doc_sec_batch.extend((rel, t_name, heading, lineno, body, s_hash) for t_name, heading, lineno, body, s_hash in secs)
+                                fts_batch.extend((rel, t_name, heading, body) for t_name, heading, _ln, body, _sh in secs)
+                            if iss:
+                                issue_batch.extend(iss)
 
-                title = ""
-                if ext == ".py":
-                    syms, eds, refs, title = _parse_python(root_p, rel, text)
-                    _insert_symbols_edges(conn, rel, syms, eds, refs)
-                elif ext in (".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".html", ".vue"):
-                    syms, eds, refs, title = _parse_web(rel, text)
-                    _insert_symbols_edges(conn, rel, syms, eds, refs)
-                elif ext == ".cs":
-                    syms, eds, refs, title = _parse_csharp(rel, text)
-                    _insert_symbols_edges(conn, rel, syms, eds, refs)
-                elif ext == ".go":
-                    syms, eds, refs, title = _parse_go(rel, text)
-                    _insert_symbols_edges(conn, rel, syms, eds, refs)
-                elif ext == ".rs":
-                    syms, eds, refs, title = _parse_rust(rel, text)
-                    _insert_symbols_edges(conn, rel, syms, eds, refs)
-                elif ext in (".json", ".toml", ".yaml", ".yml"):
-                    syms, eds, title = _parse_config_doc(rel, ext, text)
-                    _insert_symbols_edges(conn, rel, syms, eds)
-                elif ext == ".md":
-                    secs, iss, title = _parse_markdown(rel, tier, text, sha, issue_id_re)
-                    if secs:
-                        conn.executemany(
-                            "INSERT INTO doc_sections(file_path, tier, heading, lineno, body, sha256) VALUES (?,?,?,?,?,?)",
-                            [(rel, t_name, heading, lineno, body, s_hash) for t_name, heading, lineno, body, s_hash in secs],
-                        )
-                        fts_rows = [(rel, t_name, heading, body) for t_name, heading, _ln, body, _sh in secs]
-                        conn.executemany("INSERT INTO docs_fts(path, tier, heading, body) VALUES (?,?,?,?)", fts_rows)
-                        conn.executemany("INSERT INTO docs_tok_fts(path, tier, heading, body) VALUES (?,?,?,?)", fts_rows)
-                    if iss:
-                        conn.executemany(
-                            "INSERT OR REPLACE INTO issues(issue_id, title, status, category, next_step, body, source_file, lineno) VALUES (?,?,?,?,?,?,?,?)",
-                            iss,
-                        )
+                        file_batch.append((rel, lang, size_bytes, mtime_ns, sha, tier, title))
+                        updated += 1
+                    _flush_batches()
+            finally:
+                if executor is not None:
+                    executor.shutdown(wait=True)
 
-                conn.execute(
-                    "INSERT OR REPLACE INTO files(path, lang, size_bytes, mtime_ns, sha256, tier, title) VALUES (?,?,?,?,?,?,?)",
-                    (rel, lang, st.st_size, st.st_mtime_ns, sha, tier, title),
-                )
-                updated += 1
+        if is_fresh and len(to_update) >= 16:
+            conn.execute("PRAGMA synchronous=NORMAL")
 
         if updated > 0 or removed or force or not prev_ver or not prev_cfg:
             now_iso = datetime.now(timezone.utc).isoformat()
