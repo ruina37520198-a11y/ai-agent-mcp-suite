@@ -537,7 +537,7 @@ def _match_ts_method_header(
 _BRACE_INSTANCEOF_RE = re.compile(r"\binstanceof\s+([A-Z][A-Za-z0-9_]{2,})\b")
 _HAS_UPPER_RE = re.compile(r"[A-Z]")
 _BRACE_MASK_RE = re.compile(
-    r"//[^\n]*|/\*[\s\S]*?\*/|\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`"
+    r"//[^\n]*|/\*[\s\S]*?(?:\*/|$)|\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*(?:`|$)"
 )
 _NON_NL_RE = re.compile(r"[^\n]")
 
@@ -1844,11 +1844,14 @@ def _targets_stale(root_p: Path, conn: sqlite3.Connection, check_paths: list[str
     if not check_paths:
         return False
     for raw in check_paths:
-        if not raw:
+        if not raw or "\x00" in raw:
             continue
-        p = Path(raw)
-        full = p.resolve() if p.is_absolute() else (root_p / raw).resolve()
-        if not full.is_relative_to(root_p) or not full.is_file():
+        try:
+            p = Path(raw)
+            full = p.resolve() if p.is_absolute() else (root_p / raw).resolve()
+            if not full.is_relative_to(root_p) or not full.is_file():
+                continue
+        except (OSError, ValueError):
             continue
         rel = full.relative_to(root_p).as_posix()
         try:

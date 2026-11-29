@@ -229,6 +229,8 @@ def register_session(
     clean_name = (name or "").strip()
     if not clean_name:
         raise RoundtableError("Session name cannot be empty.")
+    if any(ord(ch) < 32 for ch in clean_name) or "/" in clean_name or "\\" in clean_name or clean_name in (".", "..") or ".." in clean_name:
+        raise RoundtableError(f"Invalid session name: {clean_name!r}")
     if clean_name.upper() in ("ALL", "USER", "UNKNOWN", "ROUTER", "主路由"):
         raise RoundtableError(f"Reserved session name: {clean_name}")
     ensure_room(paths)
@@ -500,7 +502,9 @@ def extract_mentioned_targets(
     seen_canon: set[str] = set()
     for lbl, canon in candidates:
         pat = re.compile(
-            r"(?i)(?:^|(?<![A-Za-z0-9_]))@" + re.escape(lbl) + r"(?=$|(?![A-Za-z0-9_]))"
+            r"(?i)(?:^|(?<![A-Za-z0-9_]))@"
+            + re.escape(lbl)
+            + r"(?=$|(?![A-Za-z0-9_\-\u4e00-\u9fff]|\.[A-Za-z0-9_]))"
         )
         if pat.search(masked):
             if canon.lower() not in seen_canon:

@@ -426,7 +426,11 @@ def _serialize_with_budget(payload: dict[str, Any], max_response_chars: int) -> 
             return best
     if base_len <= max_response_chars:
         return _dump_compact(fallback)
-    return _dump_compact({"_truncated": {"reason": "max_response_chars", "limit": max_response_chars, "original_chars": orig_len}})
+    stub = _dump_compact({"_truncated": {"reason": "max_response_chars", "limit": max_response_chars, "original_chars": orig_len}})
+    if len(stub) <= max_response_chars:
+        return stub
+    tiny = _dump_compact({"_truncated": True})
+    return tiny if len(tiny) <= max_response_chars else stub
 
 
 def _resolve_call_root(default_root: Path, default_db: Path | None, args: dict[str, Any]) -> tuple[Path, Path | None]:

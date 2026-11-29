@@ -49,8 +49,13 @@ def _normalize_targets(root_p: Path, cfg: dict[str, Any], paths: list[str]) -> l
     forbidden = cfg.get("guard", {}).get("forbidden_paths", [])
     cleaned: list[str] = []
     for raw in paths:
-        p = Path(raw)
-        full = p.resolve() if p.is_absolute() else (root_p / raw).resolve()
+        if not isinstance(raw, str) or "\x00" in raw:
+            raise BrainError("Target path contains invalid null character.")
+        try:
+            p = Path(raw)
+            full = p.resolve() if p.is_absolute() else (root_p / raw).resolve()
+        except (OSError, ValueError) as exc:
+            raise BrainError(f"Invalid target path '{raw}': {exc}") from exc
         if not full.is_relative_to(root_p):
             raise BrainError(f"Target path escapes project root: {raw}")
         rel = full.relative_to(root_p).as_posix()

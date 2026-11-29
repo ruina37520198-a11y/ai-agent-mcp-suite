@@ -9,7 +9,7 @@ from typing import Any
 import uuid
 
 from project_brain import BrainError
-from project_brain.config import load_config, resolve_root
+from project_brain.config import load_config, match_any_glob, resolve_root
 
 
 def _resolve_claims_path(root_p: Path, cfg: dict[str, Any], claims_file: Path | str | None = None) -> Path:
@@ -19,14 +19,35 @@ def _resolve_claims_path(root_p: Path, cfg: dict[str, Any], claims_file: Path | 
 
 
 def _normalize_scope(rel_path: str) -> str:
+    if not isinstance(rel_path, str) or "\x00" in rel_path:
+        raise BrainError("Invalid claim scope path: contains null character.")
     clean = rel_path.replace("\\", "/").strip().strip("/")
     if not clean or clean == "." or ".." in Path(clean).parts:
         raise BrainError(f"Invalid claim scope path: '{rel_path}'")
     return clean.casefold()
 
 
+def _glob_prefix(scope: str) -> str:
+    for ch in ("*", "?", "["):
+        if ch in scope:
+            return scope.split(ch, 1)[0].rstrip("/")
+    return scope
+
+
 def _scopes_overlap(a: str, b: str) -> bool:
-    return a == b or a.startswith(b + "/") or b.startswith(a + "/")
+    if a == b or a.startswith(b + "/") or b.startswith(a + "/"):
+        return True
+    if match_any_glob(a, [b]) or match_any_glob(b, [a]):
+        return True
+    pa, pb = _glob_prefix(a), _glob_prefix(b)
+    has_rec = "**" in a or "**" in b
+    both_glob = (pa != a) and (pb != b)
+    if has_rec or both_glob:
+        if not pa or not pb:
+            return True
+        if pa == pb or pa.startswith(pb + "/") or pb.startswith(pa + "/"):
+            return True
+    return False
 
 
 def read_ledger(claims_path: Path) -> list[dict[str, Any]]:
