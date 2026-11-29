@@ -346,16 +346,55 @@ def _init_schema(conn: sqlite3.Connection) -> None:
 
 
 _WEB_RESOLVE_EXTS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
+PS1_FUNC_RE = re.compile(r"^[ \t]*function[ \t]+([A-Za-z_][A-Za-z0-9_-]*)\b", re.IGNORECASE)
+SH_FUNC_RE = re.compile(r"^[ \t]*(?:function[ \t]+([A-Za-z_][A-Za-z0-9_-]*)(?:[ \t]*\(\))?|([A-Za-z_][A-Za-z0-9_-]*)[ \t]*\(\)[ \t]*\{)")
 
 
-def _resolve_py_module_in_set(disk_set: set[str], mod: str, cache: dict[str, str | None]) -> str | None:
+def _discover_py_prefixes(disk_set: set[str]) -> tuple[str, ...]:
+    prefixes: list[str] = ["", "src/", "lib/"]
+    seen = set(prefixes)
+    for rel in disk_set:
+        if not rel.endswith(".py"):
+            continue
+        for marker in ("/src/", "/lib/"):
+            pos = rel.find(marker)
+            if pos > 0:
+                pref = rel[: pos + len(marker)]
+                if pref not in seen:
+                    seen.add(pref)
+                    prefixes.append(pref)
+    return tuple(prefixes)
+
+
+def _own_py_prefix(rel: str) -> str:
+    for marker in ("/src/", "/lib/"):
+        pos = rel.find(marker)
+        if pos > 0:
+            return rel[: pos + len(marker)]
+    if rel.startswith("src/"):
+        return "src/"
+    if rel.startswith("lib/"):
+        return "lib/"
+    return ""
+
+
+def _resolve_py_module_in_set(
+    disk_set: set[str],
+    mod: str,
+    cache: dict[tuple[str, str], str | None],
+    *,
+    prefixes: tuple[str, ...] = ("", "src/", "lib/"),
+    own_prefix: str = "",
+) -> str | None:
     if not mod:
         return None
-    if mod in cache:
-        return cache[mod]
+    ckey = (own_prefix, mod)
+    if ckey in cache:
+        return cache[ckey]
     base = mod.replace(".", "/")
     resolved: str | None = None
-    for prefix in ("", "src/", "lib/"):
+    order = (own_prefix, *prefixes) if own_prefix and own_prefix in prefixes else prefixes
+    for prefix in order:
         cand_py = f"{prefix}{base}.py"
         if cand_py in disk_set:
             resolved = cand_py
@@ -364,7 +403,7 @@ def _resolve_py_module_in_set(disk_set: set[str], mod: str, cache: dict[str, str
         if cand_init in disk_set:
             resolved = cand_init
             break
-    cache[mod] = resolved
+    cache[ckey] = resolved
     return resolved
 
 
@@ -907,7 +946,8 @@ def _parse_python(
     text: str,
     *,
     disk_set: set[str] | None = None,
-    py_mod_cache: dict[str, str | None] | None = None,
+    py_mod_cache: dict[tuple[str, str], str | None] | None = None,
+    py_prefixes: tuple[str, ...] = ("", "src/", "lib/"),
 ) -> tuple[list[tuple], list[tuple], list[tuple], str]:
     symbols: list[tuple] = []
     edges: list[tuple] = []
@@ -925,14 +965,40 @@ def _parse_python(
     imported_files: list[tuple[str, int]] = []
     aliases: dict[str, str] = {}
     mod_cache = py_mod_cache if py_mod_cache is not None else {}
+    own_prefix = _own_py_prefix(rel)
 
-    def _resolve_mod(mod: str) -> str | None:
+    def _resolve_mod(mod: str, level: int = 0) -> str | None:
+        if level > 0:
+            parts = rel.split("/")[:-1]
+            up = level - 1
+            if up > len(parts):
+                return None
+            base_parts = parts[: len(parts) - up] if up else parts
+            if mod:
+                base_parts = base_parts + mod.split(".")
+            if not base_parts:
+                return None
+            base_str = "/".join(base_parts)
+            if disk_set is not None:
+                if f"{base_str}.py" in disk_set:
+                    return f"{base_str}.py"
+                if f"{base_str}/__init__.py" in disk_set:
+                    return f"{base_str}/__init__.py"
+                return None
+            cand_py = root.joinpath(*base_parts).with_suffix(".py")
+            if cand_py.is_file():
+                return cand_py.relative_to(root).as_posix()
+            cand_init = root.joinpath(*base_parts, "__init__.py")
+            if cand_init.is_file():
+                return cand_init.relative_to(root).as_posix()
+            return None
         if disk_set is not None:
-            return _resolve_py_module_in_set(disk_set, mod, mod_cache)
+            return _resolve_py_module_in_set(disk_set, mod, mod_cache, prefixes=py_prefixes, own_prefix=own_prefix)
         if not mod:
             return None
-        if mod in mod_cache:
-            return mod_cache[mod]
+        ckey = (own_prefix, mod)
+        if ckey in mod_cache:
+            return mod_cache[ckey]
         parts = mod.split(".")
         resolved: str | None = None
         for prefix in ((), ("src",), ("lib",)):
@@ -944,7 +1010,7 @@ def _parse_python(
             if cand_init.is_file():
                 resolved = cand_init.relative_to(root).as_posix()
                 break
-        mod_cache[mod] = resolved
+        mod_cache[ckey] = resolved
         return resolved
 
     for node in tree.body:
@@ -1020,16 +1086,38 @@ def _parse_python(
 
         def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
             mod = node.module or ""
+            lvl = int(getattr(node, "level", 0) or 0)
+            resolved = _resolve_mod(mod, lvl)
+            sub_resolved: list[str] = []
             for alias in node.names:
                 if alias.name != "*":
                     local = alias.asname or alias.name
                     aliases[local] = alias.name
                     qual = f"{mod}.{alias.name}" if mod else alias.name
                     _add_ref(self.caller, alias.name, qual, "import_ref", node.lineno)
-            resolved = _resolve_mod(mod)
-            edges.append((resolved or mod or ".", "from_import", node.lineno))
+                    sub_mod = f"{mod}.{alias.name}" if mod else alias.name
+                    sub_target = _resolve_mod(sub_mod, lvl)
+                    if sub_target and sub_target != resolved:
+                        sub_resolved.append(sub_target)
             if resolved:
+                edges.append((resolved, "from_import", node.lineno))
                 imported_files.append((resolved, node.lineno))
+            elif not sub_resolved:
+                edges.append((mod or ".", "from_import", node.lineno))
+            for sub_target in sub_resolved:
+                edges.append((sub_target, "from_import", node.lineno))
+                imported_files.append((sub_target, node.lineno))
+
+        def visit_Name(self, node: ast.Name) -> None:
+            if isinstance(node.ctx, ast.Load) and PY_CONST_NAME_RE.match(node.id):
+                _add_ref(self.caller, node.id, aliases.get(node.id, node.id), "const_ref", node.lineno)
+
+        def visit_Attribute(self, node: ast.Attribute) -> None:
+            if isinstance(node.ctx, ast.Load) and PY_CONST_NAME_RE.match(node.attr):
+                base = _expr_tail(node.value)
+                qual = f"{base[1]}.{node.attr}" if base else node.attr
+                _add_ref(self.caller, node.attr, qual, "const_ref", node.lineno)
+            self.generic_visit(node)
 
         def visit_Constant(self, node: ast.Constant) -> None:
             if check_routes and isinstance(node.value, str) and node.value.startswith(("/api/", "/vt/", "/v1/", "/v2/")):
@@ -1538,6 +1626,38 @@ def _parse_markdown(rel: str, tier: str, text: str, sha: str, issue_id_re: re.Pa
     return sections, issues, title
 
 
+def _parse_shell_script(rel: str, ext: str, text: str) -> tuple[list[tuple], str]:
+    symbols: list[tuple] = []
+    lines = text.splitlines()
+    title = Path(rel).name
+    rx = PS1_FUNC_RE if ext == ".ps1" else SH_FUNC_RE
+    kind = "ps1_function" if ext == ".ps1" else "sh_function"
+    n_lines = len(lines)
+    for idx, line in enumerate(lines, 1):
+        m = rx.match(line)
+        if not m:
+            continue
+        name = m.group(1) if ext == ".ps1" else (m.group(1) or m.group(2))
+        if not name:
+            continue
+        # Lightweight brace-depth span scan (skipping # line comments)
+        depth = 0
+        opened = False
+        end_ln = idx
+        for j in range(idx, min(n_lines, idx + 400) + 1):
+            code = lines[j - 1].split("#", 1)[0]
+            ob = code.count("{")
+            cb = code.count("}")
+            if ob:
+                opened = True
+            depth += ob - cb
+            if opened and depth <= 0:
+                end_ln = j
+                break
+        symbols.append((name, name, kind, idx, end_ln, line.strip()[:160], ""))
+    return symbols, title
+
+
 def build_or_update_index(
     root: Path | str | None = None,
     db_path: Path | str | None = None,
@@ -1573,7 +1693,8 @@ def build_or_update_index(
         }
         disk_files = _iter_repo_files(root_p, cfg)
         disk_set = {rel for rel, _, _, _ in disk_files}
-        py_mod_cache: dict[str, str | None] = {}
+        py_prefixes = _discover_py_prefixes(disk_set)
+        py_mod_cache: dict[tuple[str, str], str | None] = {}
         issue_id_re = re.compile(str(cfg.get("issues", {}).get("id_regex", r"(?:ISSUE|BUG|TASK)-\d+")))
 
         removed = sorted(set(existing) - disk_set)
@@ -1691,7 +1812,7 @@ def build_or_update_index(
                         title = ""
                         if ext == ".py":
                             syms, eds, refs, title = _parse_python(
-                                root_p, rel, text, disk_set=disk_set, py_mod_cache=py_mod_cache
+                                root_p, rel, text, disk_set=disk_set, py_mod_cache=py_mod_cache, py_prefixes=py_prefixes
                             )
                             if syms:
                                 sym_batch.extend((rel, *s) for s in syms)
@@ -1699,6 +1820,10 @@ def build_or_update_index(
                                 edge_batch.extend((rel, *e) for e in eds)
                             if refs:
                                 ref_batch.extend((rel, *r) for r in refs)
+                        elif ext in (".ps1", ".sh"):
+                            syms, title = _parse_shell_script(rel, ext, text)
+                            if syms:
+                                sym_batch.extend((rel, *s) for s in syms)
                         elif ext in (".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".html", ".vue"):
                             syms, eds, refs, title = _parse_web(rel, text, disk_set=disk_set)
                             if syms:

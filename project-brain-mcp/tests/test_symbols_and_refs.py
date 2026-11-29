@@ -654,6 +654,68 @@ class SymbolsAndRefsTests(unittest.TestCase):
         ov_full = get_symbols_overview(self.root, "src/many_syms.py", limit=50)
         self.assertFalse(ov_full.get("truncated", False))
 
+    def test_v072_py_const_refs_nested_src_imports_and_shell_scripts(self):
+        from project_brain.briefing import query_code_graph, search_code
+
+        # 1) Nested monorepo src/ layout + `from pkg import submod` + Python uppercase constant refs
+        self._put(
+            "pkg-a/src/mypkg/__init__.py",
+            "",
+        )
+        self._put(
+            "pkg-a/src/mypkg/paths.py",
+            "OVERRIDE_ENV = 'MY_DATA_DIR'\n"
+            "def resolve_dir(env):\n"
+            "    return env.get(OVERRIDE_ENV)\n",
+        )
+        self._put(
+            "pkg-a/src/mypkg/legacy.py",
+            "from mypkg import paths\n"
+            "def migrate(env):\n"
+            "    return env.get(paths.OVERRIDE_ENV)\n",
+        )
+        self._put(
+            "pkg-a/tests/test_paths.py",
+            "from mypkg.paths import resolve_dir\n"
+            "def test_ok():\n"
+            "    assert resolve_dir({}) is None\n",
+        )
+        # 2) PowerShell & Bash scripts indexed for search_code with enclosing function caller
+        self._put(
+            "Start-App.ps1",
+            "function Get-CliStrings {\n"
+            "    param($Root)\n"
+            "    $dir = $env:MY_DATA_DIR\n"
+            "    return $dir\n"
+            "}\n",
+        )
+        self._put(
+            "scripts/run.sh",
+            "setup_env() {\n"
+            "    echo \"$MY_DATA_DIR\"\n"
+            "}\n",
+        )
+
+        # Nested src/ imported_by + test_covers now connect in brain_edit_brief!
+        brief = get_edit_brief(self.root, ["pkg-a/src/mypkg/paths.py"])
+        impact = brief["code_impact"][0]
+        self.assertIn("pkg-a/src/mypkg/legacy.py [from_import]", impact["imported_by"])
+        self.assertIn("pkg-a/tests/test_paths.py [test_covers]", impact["imported_by"])
+        cg_tests = query_code_graph(self.root, "pkg-a/src/mypkg/paths.py", kind="tests")
+        self.assertTrue(any(e["src_file"] == "pkg-a/tests/test_paths.py" for e in cg_tests["edges"]))
+
+        # Python uppercase constant refs (both bare and attribute-qualified) with high confidence!
+        refs = find_references(self.root, "OVERRIDE_ENV", definition_file="pkg-a/src/mypkg/paths.py")
+        ref_pairs = {(r["file_path"], r["caller"], r["confidence"]) for r in refs["references"]}
+        self.assertIn(("pkg-a/src/mypkg/paths.py", "resolve_dir", "high"), ref_pairs)
+        self.assertIn(("pkg-a/src/mypkg/legacy.py", "migrate", "high"), ref_pairs)
+
+        # PowerShell and Bash scripts found by search_code with enclosing function callers!
+        sc = search_code(self.root, "MY_DATA_DIR")
+        hits = {(m["file_path"], m["caller"]) for m in sc["matches"]}
+        self.assertIn(("Start-App.ps1", "Get-CliStrings"), hits)
+        self.assertIn(("scripts/run.sh", "setup_env"), hits)
+
 
 if __name__ == "__main__":
     unittest.main()
