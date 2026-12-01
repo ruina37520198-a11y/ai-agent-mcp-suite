@@ -818,6 +818,30 @@ class SymbolsAndRefsTests(unittest.TestCase):
         sc_custom = search_code(self.root, "_VelvetStrength", lang="myshader")
         self.assertEqual([m["file_path"] for m in sc_custom["matches"]], ["Assets/Suite/Shaders/Custom.myshader"])
 
+        # Inline `namespace X { public static class Y {` is indexed as cs_type with nested methods
+        self._put(
+            "Assets/Suite/InlineNs.cs",
+            "namespace InlineNs { public static class InlineStore {\n"
+            "    public static void SaveAll() {}\n"
+            "}}\n",
+        )
+        s_inline = find_symbol(self.root, "InlineStore")
+        self.assertEqual(s_inline["count"], 1)
+        self.assertEqual(s_inline["matches"][0]["qualname"], "InlineNs.InlineStore")
+        s_inline_m = find_symbol(self.root, "InlineStore.SaveAll")
+        self.assertEqual(s_inline_m["count"], 1)
+        self.assertEqual(s_inline_m["matches"][0]["qualname"], "InlineNs.InlineStore.SaveAll")
+
+        # search_code returns >8 hits in a single dense file when limit allows, and sets truncated=True if capped
+        many_props = "\n".join(f'private static readonly int Prop{i} = Shader.PropertyToID("_P{i}");' for i in range(25))
+        self._put("Assets/Suite/ManyProps.cs", f"public class ManyProps {{\n{many_props}\n}}\n")
+        sc_all = search_code(self.root, "Shader.PropertyToID", relative_path="Assets/Suite/ManyProps.cs", limit=50)
+        self.assertEqual(sc_all["count"], 25)
+        self.assertFalse(sc_all.get("truncated", False))
+        sc_cap = search_code(self.root, "Shader.PropertyToID", relative_path="Assets/Suite/ManyProps.cs", limit=10)
+        self.assertEqual(sc_cap["count"], 10)
+        self.assertTrue(sc_cap.get("truncated", False))
+
 
 if __name__ == "__main__":
     unittest.main()

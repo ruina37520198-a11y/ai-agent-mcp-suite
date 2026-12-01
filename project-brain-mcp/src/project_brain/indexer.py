@@ -53,7 +53,7 @@ I18N_KEY_RE = re.compile(r"""(?:data-i18n\s*=\s*["']|\bt\s*\(\s*["'])([A-Za-z0-9
 
 CS_NS_RE = re.compile(r"^[ \t]*namespace\s+([A-Za-z_][A-Za-z0-9_.]*)", re.MULTILINE)
 CS_USING_RE = re.compile(r"^[ \t]*using\s+(?:static\s+)?(?:[A-Za-z_][A-Za-z0-9_]*\s*=\s*)?([A-Za-z_][A-Za-z0-9_.]*)\s*;", re.MULTILINE)
-CS_TYPE_RE = re.compile(r"^[ \t]*(?:(?:public|internal|private|protected)\s+)?(?:(?:static|abstract|sealed|partial|readonly|ref)\s+)*(?:class|struct|interface|enum|record)\s+([A-Za-z_][A-Za-z0-9_]*)", re.MULTILINE)
+CS_TYPE_RE = re.compile(r"^[ \t]*(?:namespace\s+[A-Za-z_][A-Za-z0-9_.]*\s*\{\s*)?(?:(?:public|internal|private|protected)\s+)?(?:(?:static|abstract|sealed|partial|readonly|ref)\s+)*(?:class|struct|interface|enum|record)\s+([A-Za-z_][A-Za-z0-9_]*)", re.MULTILINE)
 CS_METHOD_RE = re.compile(r"^[ \t]*(?:public|protected|internal|private)[ \t]+(?:static[ \t]+|async[ \t]+|virtual[ \t]+|override[ \t]+|sealed[ \t]+|extern[ \t]+)*(?:[A-Za-z0-9_<>,\[\]?]+)[ \t]+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)", re.MULTILINE)
 SHADER_NAME_RE = re.compile(r'^[ \t]*Shader\s+"([^"]+)"', re.MULTILINE)
 SHADER_FN_RE = re.compile(r"^[ \t]*(?:void|bool|int|uint|half\d?|float\d?(?:x\d)?|fixed\d?|vec\d|mat\d|struct\s+\w+|[A-Z][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)\s*(?::\s*[A-Za-z0-9_]+\s*)?\{", re.MULTILINE)
@@ -1396,7 +1396,7 @@ def _parse_csharp(rel: str, text: str) -> tuple[list[tuple], list[tuple], list[t
     for m in CS_METHOD_RE.finditer(text):
         ln = bisect_right(lstarts, m.start())
         end_ln = _find_brace_end_line(masked, ln)
-        owner = next((t_qn for t_qn, t_s, t_e in sorted_types if t_s < ln <= t_e), "")
+        owner = next((t_qn for t_qn, t_s, t_e in sorted_types if t_s <= ln <= t_e), "")
         qn = f"{owner}.{m.group(1)}" if owner else (f"{ns}.{m.group(1)}" if ns else m.group(1))
         symbols.append((m.group(1), qn, "cs_method", ln, end_ln, f"{m.group(1)}({m.group(2).strip()})", ""))
 

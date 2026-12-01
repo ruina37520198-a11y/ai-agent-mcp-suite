@@ -1188,6 +1188,7 @@ def _search_code_in_conn(
     limit: int = 25,
 ) -> dict[str, Any]:
     cap = max(1, min(int(limit), 100))
+    per_file_cap = cap if len(candidate_paths) <= 5 else min(cap, max(12, cap // 2))
     if regex:
         flags = 0 if case_sensitive else re.IGNORECASE
         try:
@@ -1201,42 +1202,44 @@ def _search_code_in_conn(
         needle = q if case_sensitive else q.casefold()
         ascii_needle_bytes = needle.encode("ascii") if q.isascii() else None
 
-    def _scan_one(rel: str) -> list[tuple[str, int, str]]:
+    def _scan_one(rel: str) -> tuple[list[tuple[str, int, str]], bool]:
         fp = root_p / rel
         try:
             raw = fp.read_bytes()
         except OSError:
-            return []
+            return [], False
         if b"\x00" in raw[:1024]:
-            return []
+            return [], False
         # Fast C-level raw-byte pre-filter for ASCII literal queries before UTF-8 decoding
         # (case-insensitive byte check is only exact when file bytes are pure ASCII; non-ASCII falls through to casefold())
         if ascii_needle_bytes is not None:
             if case_sensitive:
                 if ascii_needle_bytes not in raw:
-                    return []
+                    return [], False
             elif raw.isascii() and ascii_needle_bytes not in raw.lower():
-                return []
+                return [], False
         text = raw.decode("utf-8-sig", errors="replace")
         # Fast whole-file pre-check before splitting lines
         if rx is None:
             if ascii_needle_bytes is None:
                 hay = text if case_sensitive else text.casefold()
                 if needle not in hay:
-                    return []
+                    return [], False
         elif not rx.search(text):
-            return []
+            return [], False
         hits: list[tuple[str, int, str]] = []
+        file_trunc = False
         for idx, line in enumerate(text.splitlines(), 1):
             matched = bool(rx.search(line)) if rx is not None else (needle in (line if case_sensitive else line.casefold()))
             if matched:
+                if len(hits) >= per_file_cap:
+                    file_trunc = True
+                    break
                 snip = line.strip()
                 if len(snip) > 160:
                     snip = snip[:157] + "..."
                 hits.append((rel, idx, snip))
-                if len(hits) >= 8:
-                    break
-        return hits
+        return hits, file_trunc
 
     raw_hits: list[tuple[str, int, str]] = []
     truncated = False
@@ -1247,8 +1250,10 @@ def _search_code_in_conn(
         with ThreadPoolExecutor(max_workers=4) as ex:
             for start in range(0, len(candidate_paths), batch_sz):
                 chunk = candidate_paths[start : start + batch_sz]
-                for file_hits in ex.map(_scan_one, chunk):
+                for file_hits, f_trunc in ex.map(_scan_one, chunk):
                     scanned += 1
+                    if f_trunc:
+                        truncated = True
                     if file_hits:
                         raw_hits.extend(file_hits)
                 if len(raw_hits) >= cap:
@@ -1257,7 +1262,9 @@ def _search_code_in_conn(
     else:
         for rel in candidate_paths:
             scanned += 1
-            file_hits = _scan_one(rel)
+            file_hits, f_trunc = _scan_one(rel)
+            if f_trunc:
+                truncated = True
             if file_hits:
                 raw_hits.extend(file_hits)
                 if len(raw_hits) >= cap:

@@ -307,7 +307,7 @@ def _detect_loopback_listeners_for_port_win32(req_host: str, req_port: int) -> l
     Fresh kernel-level loopback listener lookup via Win32 iphlpapi.GetExtendedTcpTable + QueryFullProcessImageNameW.
     Returns:
       - list of (pid, exe_path, literal_loopback_addr) for all matching loopback listeners on req_port
-      - None if the Win32 API itself could not be invoked (caller may fall back to PowerShell)
+      - None if the Win32 API itself could not be invoked (caller fails closed)
     """
     if os.name != "nt":
         return None
@@ -409,7 +409,7 @@ def discover_ls_candidates(
     Pair credentials strictly with a fresh, unambiguous verified (LocalAddress, LocalPort, PID) listener.
     - When env ANTIGRAVITY_LS_ADDRESS + ANTIGRAVITY_CSRF_TOKEN are present:
       performs a fresh OS-level listener-owner + trusted-executable check (via Win32 GetExtendedTcpTable
-      + QueryFullProcessImageNameW on Windows, falling back to PowerShell only if Win32 API fails),
+      + QueryFullProcessImageNameW on Windows, failing closed if the Win32 API cannot be invoked),
       matching ONLY a single unambiguous trusted PID on literal loopback IP (`127.0.0.1:<port>` or `[::1]:<port>`).
       NEVER caches stale PID/port bindings and NEVER sprays env tokens across unrelated ports or ambiguous PIDs.
     - Otherwise uses a single process's own `--csrf_token` strictly on its own literal loopback endpoints.
