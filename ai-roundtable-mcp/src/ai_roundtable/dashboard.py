@@ -48,7 +48,7 @@ def collect_state(home: Path, room: str) -> dict[str, Any]:
         "main_router": status["main_router"],
         "directory": core.load_directory(paths),
         "groups": core.load_groups(paths),
-        "messages": core.read_messages(paths)[-300:],
+        "messages": core.read_tail_messages(paths, 300),
         "cursors": load_json(paths.cursors_file, {}),
         "listeners": status["listeners"],
     }

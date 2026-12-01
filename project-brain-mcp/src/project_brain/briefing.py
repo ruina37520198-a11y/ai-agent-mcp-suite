@@ -1195,9 +1195,11 @@ def _search_code_in_conn(
         except re.error as exc:
             raise BrainError(f"Invalid regex '{q}': {exc}") from exc
         needle = ""
+        ascii_needle_bytes: bytes | None = None
     else:
         rx = None
         needle = q if case_sensitive else q.casefold()
+        ascii_needle_bytes = needle.encode("ascii") if q.isascii() else None
 
     def _scan_one(rel: str) -> list[tuple[str, int, str]]:
         fp = root_p / rel
@@ -1207,12 +1209,21 @@ def _search_code_in_conn(
             return []
         if b"\x00" in raw[:1024]:
             return []
+        # Fast C-level raw-byte pre-filter for ASCII literal queries before UTF-8 decoding
+        # (case-insensitive byte check is only exact when file bytes are pure ASCII; non-ASCII falls through to casefold())
+        if ascii_needle_bytes is not None:
+            if case_sensitive:
+                if ascii_needle_bytes not in raw:
+                    return []
+            elif raw.isascii() and ascii_needle_bytes not in raw.lower():
+                return []
         text = raw.decode("utf-8-sig", errors="replace")
         # Fast whole-file pre-check before splitting lines
         if rx is None:
-            hay = text if case_sensitive else text.casefold()
-            if needle not in hay:
-                return []
+            if ascii_needle_bytes is None:
+                hay = text if case_sensitive else text.casefold()
+                if needle not in hay:
+                    return []
         elif not rx.search(text):
             return []
         hits: list[tuple[str, int, str]] = []

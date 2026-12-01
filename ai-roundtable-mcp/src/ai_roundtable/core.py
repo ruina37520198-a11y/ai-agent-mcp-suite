@@ -365,6 +365,158 @@ def resolve_identity(
     return result
 
 
+def _read_tail_synced_lines(path: Path, tail_bytes: int) -> tuple[list[bytes], bool]:
+    """Read tail bytes and sync cleanly onto a LF line boundary (0x0A never occurs inside UTF-8 multibyte chars)."""
+    if not path.is_file():
+        return [], True
+    with path.open("rb") as fh:
+        size = os.fstat(fh.fileno()).st_size
+        if size <= 0:
+            return [], True
+        if size <= tail_bytes:
+            return fh.read().splitlines(), True
+        fh.seek(size - tail_bytes)
+        raw = fh.read()
+    nl = raw.find(b"\n")
+    if nl == -1:
+        return [], False
+    return raw[nl + 1 :].splitlines(), False
+
+
+def _parse_json_line_bytes(raw_line: bytes) -> dict[str, Any] | None:
+    stripped = raw_line.strip()
+    if not stripped:
+        return None
+    try:
+        obj = json.loads(stripped.decode("utf-8", errors="replace"))
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        return None
+
+
+def read_last_seq(paths: RoomPaths) -> int:
+    """O(1) tail-sync lookup of the latest message sequence number without parsing full history."""
+    ensure_room(paths)
+    chunk = 4096
+    while True:
+        lines, reached_bof = _read_tail_synced_lines(paths.messages_file, chunk)
+        for raw_ln in reversed(lines):
+            rec = _parse_json_line_bytes(raw_ln)
+            if rec is not None and "seq" in rec:
+                try:
+                    return int(rec["seq"])
+                except (TypeError, ValueError):
+                    continue
+        if reached_bof:
+            return 0
+        chunk *= 4
+
+
+def read_tail_messages(paths: RoomPaths, limit: int) -> list[dict[str, Any]]:
+    """Read the last `limit` valid messages via geometric backward tail-sync without full-file JSON parsing."""
+    ensure_room(paths)
+    if limit <= 0:
+        return read_messages(paths)
+    chunk = max(8192, min(limit * 1024, 1_048_576))
+    while True:
+        lines, reached_bof = _read_tail_synced_lines(paths.messages_file, chunk)
+        non_empty = [ln for ln in lines if ln.strip()]
+        if reached_bof or len(non_empty) >= limit:
+            parsed: list[dict[str, Any]] = []
+            for raw_ln in reversed(non_empty):
+                rec = _parse_json_line_bytes(raw_ln)
+                if rec is not None:
+                    parsed.append(rec)
+                    if len(parsed) >= limit:
+                        break
+            if len(parsed) >= limit or reached_bof:
+                parsed.reverse()
+                return parsed
+        chunk *= 4
+
+
+def read_messages_after_seq(paths: RoomPaths, after_seq: int) -> list[dict[str, Any]]:
+    """Read only messages with seq > after_seq using O(1) tail check + geometric backward sync."""
+    ensure_room(paths)
+    target = int(after_seq)
+    if target <= 0:
+        return read_messages(paths)
+    if read_last_seq(paths) <= target:
+        return []
+    chunk = 16384
+    while True:
+        lines, reached_bof = _read_tail_synced_lines(paths.messages_file, chunk)
+        first_valid_seq: int | None = None
+        for raw_ln in lines:
+            rec = _parse_json_line_bytes(raw_ln)
+            if rec is not None and "seq" in rec:
+                try:
+                    first_valid_seq = int(rec["seq"])
+                    break
+                except (TypeError, ValueError):
+                    continue
+        if reached_bof or (first_valid_seq is not None and first_valid_seq <= target):
+            out: list[dict[str, Any]] = []
+            for raw_ln in lines:
+                rec = _parse_json_line_bytes(raw_ln)
+                if rec is not None and int(rec.get("seq", 0)) > target:
+                    out.append(rec)
+            return out
+        chunk *= 4
+
+
+def find_message_by_seq(paths: RoomPaths, target_seq: int) -> dict[str, Any] | None:
+    """Find a specific message by seq, scanning backward from EOF via tail-sync chunks."""
+    ensure_room(paths)
+    want = int(target_seq)
+    if want <= 0:
+        return None
+    chunk = 16384
+    while True:
+        lines, reached_bof = _read_tail_synced_lines(paths.messages_file, chunk)
+        first_valid_seq: int | None = None
+        for raw_ln in lines:
+            rec = _parse_json_line_bytes(raw_ln)
+            if rec is None:
+                continue
+            try:
+                sq = int(rec.get("seq", -1))
+            except (TypeError, ValueError):
+                continue
+            if first_valid_seq is None:
+                first_valid_seq = sq
+            if sq == want:
+                return rec
+        if reached_bof or (first_valid_seq is not None and first_valid_seq < want):
+            return None
+        chunk *= 4
+
+
+def _count_messages_fast(paths: RoomPaths) -> tuple[int, int]:
+    """Compute exact (valid_message_count, last_seq) in one streaming universal-newline pass."""
+    ensure_room(paths)
+    count = 0
+    last_seq = 0
+    with paths.messages_file.open("r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                rec = json.loads(s)
+            except Exception:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            count += 1
+            if "seq" in rec:
+                try:
+                    last_seq = int(rec["seq"])
+                except (TypeError, ValueError):
+                    pass
+    return count, last_seq
+
+
 def read_messages(paths: RoomPaths) -> list[dict[str, Any]]:
     ensure_room(paths)
     msgs: list[dict[str, Any]] = []
@@ -393,8 +545,7 @@ def append_message(paths: RoomPaths, record: dict[str, Any]) -> dict[str, Any]:
                 f"- Supported platforms: Antigravity, Claude Code, Codex, Hermes\n\n---\n\n",
                 encoding="utf-8",
             )
-        msgs = read_messages(paths)
-        next_seq = (int(msgs[-1]["seq"]) + 1) if msgs else 1
+        next_seq = read_last_seq(paths) + 1
         rec = dict(record)
         rec["seq"] = next_seq
         rec["timestamp"] = now_iso()
@@ -454,17 +605,32 @@ def update_listener(
 
 
 def is_pid_alive(pid: int) -> bool:
-    if pid <= 0:
+    if isinstance(pid, bool) or pid <= 0:
         return False
     if os.name == "nt":
+        if pid > 0xFFFFFFFF:
+            return False
         try:
-            res = subprocess.run(
-                ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
-                capture_output=True,
-                timeout=3,
-            )
-            out = res.stdout.decode("ascii", errors="ignore")
-            return str(pid) in out
+            import ctypes
+            from ctypes import wintypes
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            k32.OpenProcess.restype = wintypes.HANDLE
+            k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            k32.WaitForSingleObject.restype = wintypes.DWORD
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
+
+            # SYNCHRONIZE = 0x00100000; ONLY WAIT_TIMEOUT (0x00000102) confirms live running process.
+            # Access denial (NULL handle) and WAIT_FAILED (0xFFFFFFFF) are treated as unverified -> False.
+            handle = k32.OpenProcess(0x00100000, False, int(pid))
+            if not handle:
+                return False
+            try:
+                return int(k32.WaitForSingleObject(handle, 0)) == 0x00000102
+            finally:
+                k32.CloseHandle(handle)
         except Exception:
             return False
     try:
@@ -872,10 +1038,7 @@ def relay(
     source_verified = False
 
     if original_seq is not None:
-        source_rec = next(
-            (m for m in read_messages(paths) if int(m.get("seq", -1)) == int(original_seq)),
-            None,
-        )
+        source_rec = find_message_by_seq(paths, int(original_seq))
         if source_rec is None:
             raise RoundtableError(f"Original message seq #{original_seq} not found in room '{paths.room}'.")
         # Derive authoritative sender/body/attachments directly from the stored record
@@ -1010,7 +1173,7 @@ def check_inbox(
     actor = identity["name"]
     cursor = int(since_seq) if since_seq is not None else get_cursor(paths, actor)
     sessions = load_directory(paths)
-    msgs = read_messages(paths)
+    msgs = read_messages_after_seq(paths, cursor)
     matched = [
         m
         for m in msgs
@@ -1102,6 +1265,8 @@ def get_history(
     limit: int = 20,
     actor: str | None = None,
 ) -> list[dict[str, Any]]:
+    if not actor and limit > 0:
+        return read_tail_messages(paths, limit)
     msgs = read_messages(paths)
     if actor:
         low = actor.strip().lower()
@@ -1119,7 +1284,7 @@ def get_status(paths: RoomPaths) -> dict[str, Any]:
     ensure_room(paths)
     sessions = load_directory(paths)
     groups = load_groups(paths)
-    msgs = read_messages(paths)
+    msg_count, last_seq = _count_messages_fast(paths)
     cursors = load_json(paths.cursors_file, {})
     raw_listeners = load_json(paths.listeners_file, {})
     listeners: dict[str, Any] = {}
@@ -1140,8 +1305,8 @@ def get_status(paths: RoomPaths) -> dict[str, Any]:
         "active_session_count": len(active_sessions),
         "paused_session_count": len(paused_sessions),
         "group_count": len(groups),
-        "message_count": len(msgs),
-        "last_seq": int(msgs[-1]["seq"]) if msgs else 0,
+        "message_count": msg_count,
+        "last_seq": last_seq,
         "hermes_queue_count": len(hermes_queue) if isinstance(hermes_queue, list) else 0,
         "cursors": cursors,
         "listeners": listeners,

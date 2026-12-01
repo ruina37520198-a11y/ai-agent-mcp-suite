@@ -276,7 +276,22 @@ def _iter_repo_files(root_p: Path, cfg: dict[str, Any]) -> list[tuple[str, Path,
     return found
 
 
-def _init_schema(conn: sqlite3.Connection) -> None:
+_SECONDARY_INDEX_SQL = """
+        CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
+        CREATE INDEX IF NOT EXISTS idx_symbols_file ON symbols(file_path);
+        CREATE INDEX IF NOT EXISTS idx_edges_src ON edges(src_file);
+        CREATE INDEX IF NOT EXISTS idx_edges_dst ON edges(dst_target);
+        CREATE INDEX IF NOT EXISTS idx_doc_sec_file ON doc_sections(file_path);
+        CREATE INDEX IF NOT EXISTS idx_symrefs_target ON symbol_refs(target_name);
+        CREATE INDEX IF NOT EXISTS idx_symrefs_file ON symbol_refs(src_file);
+"""
+
+
+def _ensure_secondary_indexes(conn: sqlite3.Connection) -> None:
+    conn.executescript(_SECONDARY_INDEX_SQL)
+
+
+def _init_schema(conn: sqlite3.Connection, *, create_secondary_indexes: bool = True) -> None:
     conn.executescript(
         """
         PRAGMA journal_mode=WAL;
@@ -302,8 +317,6 @@ def _init_schema(conn: sqlite3.Connection) -> None:
             signature TEXT NOT NULL,
             doc_summary TEXT NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
-        CREATE INDEX IF NOT EXISTS idx_symbols_file ON symbols(file_path);
         CREATE TABLE IF NOT EXISTS edges (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             src_file TEXT NOT NULL,
@@ -311,8 +324,6 @@ def _init_schema(conn: sqlite3.Connection) -> None:
             kind TEXT NOT NULL,
             lineno INTEGER NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS idx_edges_src ON edges(src_file);
-        CREATE INDEX IF NOT EXISTS idx_edges_dst ON edges(dst_target);
         CREATE TABLE IF NOT EXISTS doc_sections (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             file_path TEXT NOT NULL,
@@ -322,7 +333,6 @@ def _init_schema(conn: sqlite3.Connection) -> None:
             body TEXT NOT NULL,
             sha256 TEXT NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS idx_doc_sec_file ON doc_sections(file_path);
         CREATE TABLE IF NOT EXISTS symbol_refs (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             src_file TEXT NOT NULL,
@@ -332,8 +342,6 @@ def _init_schema(conn: sqlite3.Connection) -> None:
             ref_kind TEXT NOT NULL,
             lineno INTEGER NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS idx_symrefs_target ON symbol_refs(target_name);
-        CREATE INDEX IF NOT EXISTS idx_symrefs_file ON symbol_refs(src_file);
         CREATE TABLE IF NOT EXISTS issues (
             issue_id TEXT PRIMARY KEY,
             title TEXT NOT NULL,
@@ -352,6 +360,8 @@ def _init_schema(conn: sqlite3.Connection) -> None:
         );
         """
     )
+    if create_secondary_indexes:
+        _ensure_secondary_indexes(conn)
 
 
 _WEB_RESOLVE_EXTS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
@@ -857,6 +867,32 @@ def _extract_brace_lang_refs(
     return refs
 
 
+_AST_LEAF_TYPES = frozenset({
+    ast.Load, ast.Store, ast.Del, ast.Pass, ast.Break, ast.Continue,
+    ast.Global, ast.Nonlocal, ast.Add, ast.Sub, ast.Mult, ast.MatMult,
+    ast.Div, ast.Mod, ast.Pow, ast.LShift, ast.RShift, ast.BitOr,
+    ast.BitXor, ast.BitAnd, ast.FloorDiv, ast.Invert, ast.Not, ast.UAdd,
+    ast.USub, ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE,
+    ast.Is, ast.IsNot, ast.In, ast.NotIn, ast.And, ast.Or, ast.alias,
+})
+_AST_SKIP_FIELDS = frozenset({
+    "ctx", "op", "ops", "id", "attr", "arg", "name", "asname",
+    "module", "level", "type_comment", "kind", "conversion",
+})
+_AST_CHILD_FIELDS_CACHE: dict[type, tuple[str, ...]] = {}
+_SCALAR_TYPES = (str, int, float, bool, bytes, type(None))
+_DYNAMIC_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def _child_fields_for(cls: type) -> tuple[str, ...]:
+    fields = _AST_CHILD_FIELDS_CACHE.get(cls)
+    if fields is None:
+        raw = getattr(cls, "_fields", ())
+        fields = tuple(f for f in raw if f not in _AST_SKIP_FIELDS)
+        _AST_CHILD_FIELDS_CACHE[cls] = fields
+    return fields
+
+
 def _parse_python(
     root: Path,
     rel: str,
@@ -959,10 +995,12 @@ def _parse_python(
                     local = alias.asname or alias.name
                     aliases[local] = alias.name
 
-    # Single-pass AST visitor extracts imports, API routes, and caller-qualified refs together
+    # Single-pass precomputed type-dispatch walker (eliminates ast.NodeVisitor getattr/iter_fields overhead)
     refs: list[tuple] = []
     seen_refs: set[tuple] = set()
     check_routes = ("/api/" in text) or ("/vt/" in text) or ("/v1/" in text) or ("/v2/" in text)
+    scope_stack: list[str] = ["<module>"]
+    class_stack: list[str] = []
 
     def _add_ref(caller: str, t_name: str, t_qual: str, r_kind: str, ln: int) -> None:
         if not t_name or len(t_name) < 2 or t_name in _REF_SKIP_NAMES:
@@ -973,153 +1011,203 @@ def _parse_python(
             refs.append(key)
 
     def _expr_tail(node: ast.AST) -> tuple[str, str] | None:
-        if isinstance(node, ast.Name):
-            n = node.id
+        nc = node.__class__
+        if nc is ast.Name:
+            n = node.id  # type: ignore[attr-defined]
             return n, aliases.get(n, n)
-        if isinstance(node, ast.Attribute):
-            base = _expr_tail(node.value)
+        if nc is ast.Attribute:
+            base = _expr_tail(node.value)  # type: ignore[attr-defined]
+            attr = node.attr  # type: ignore[attr-defined]
             if base:
-                return node.attr, f"{base[1]}.{node.attr}"
-            return node.attr, node.attr
+                return attr, f"{base[1]}.{attr}"
+            return attr, attr
         return None
 
-    class _Visitor(ast.NodeVisitor):
-        def __init__(self) -> None:
-            self.scope_stack: list[str] = ["<module>"]
-            self.class_stack: list[str] = []
-            self._skip_const_nodes: set[int] = set()
-
-        @property
-        def caller(self) -> str:
-            return self.scope_stack[-1]
-
-        def visit_Import(self, node: ast.Import) -> None:
-            for alias in node.names:
-                local = alias.asname or alias.name.split(".")[0]
-                aliases[local] = alias.name
-                resolved = _resolve_mod(alias.name)
-                edges.append((resolved or alias.name, "import", node.lineno))
-                if resolved:
-                    imported_files.append((resolved, node.lineno))
-
-        def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
-            mod = node.module or ""
-            lvl = int(getattr(node, "level", 0) or 0)
-            resolved = _resolve_mod(mod, lvl)
-            sub_resolved: list[str] = []
-            for alias in node.names:
-                if alias.name != "*":
-                    local = alias.asname or alias.name
-                    aliases[local] = alias.name
-                    qual = f"{mod}.{alias.name}" if mod else alias.name
-                    _add_ref(self.caller, alias.name, qual, "import_ref", node.lineno)
-                    sub_mod = f"{mod}.{alias.name}" if mod else alias.name
-                    sub_target = _resolve_mod(sub_mod, lvl)
-                    if sub_target and sub_target != resolved:
-                        sub_resolved.append(sub_target)
+    def _h_import(node: ast.Import) -> None:
+        ln = node.lineno
+        for alias in node.names:
+            aname = alias.name
+            local = alias.asname or aname.split(".")[0]
+            aliases[local] = aname
+            resolved = _resolve_mod(aname)
+            edges.append((resolved or aname, "import", ln))
             if resolved:
-                edges.append((resolved, "from_import", node.lineno))
-                imported_files.append((resolved, node.lineno))
-            elif not sub_resolved:
-                edges.append((mod or ".", "from_import", node.lineno))
-            for sub_target in sub_resolved:
-                edges.append((sub_target, "from_import", node.lineno))
-                imported_files.append((sub_target, node.lineno))
+                imported_files.append((resolved, ln))
 
-        def visit_Name(self, node: ast.Name) -> None:
-            if id(node) not in self._skip_const_nodes and isinstance(node.ctx, ast.Load) and PY_CONST_NAME_RE.match(node.id):
-                _add_ref(self.caller, node.id, aliases.get(node.id, node.id), "const_ref", node.lineno)
+    def _h_import_from(node: ast.ImportFrom) -> None:
+        mod = node.module or ""
+        lvl = int(node.level or 0)
+        ln = node.lineno
+        caller = scope_stack[-1]
+        resolved = _resolve_mod(mod, lvl)
+        sub_resolved: list[str] = []
+        for alias in node.names:
+            aname = alias.name
+            if aname != "*":
+                local = alias.asname or aname
+                aliases[local] = aname
+                qual = f"{mod}.{aname}" if mod else aname
+                _add_ref(caller, aname, qual, "import_ref", ln)
+                sub_target = _resolve_mod(qual, lvl)
+                if sub_target and sub_target != resolved:
+                    sub_resolved.append(sub_target)
+        if resolved:
+            edges.append((resolved, "from_import", ln))
+            imported_files.append((resolved, ln))
+        elif not sub_resolved:
+            edges.append((mod or ".", "from_import", ln))
+        for sub_target in sub_resolved:
+            edges.append((sub_target, "from_import", ln))
+            imported_files.append((sub_target, ln))
 
-        def visit_Attribute(self, node: ast.Attribute) -> None:
-            if id(node) not in self._skip_const_nodes and isinstance(node.ctx, ast.Load) and PY_CONST_NAME_RE.match(node.attr):
-                base = _expr_tail(node.value)
-                qual = f"{base[1]}.{node.attr}" if base else node.attr
-                _add_ref(self.caller, node.attr, qual, "const_ref", node.lineno)
-            self.generic_visit(node)
+    def _h_name(node: ast.Name) -> None:
+        nid = node.id
+        if node.ctx.__class__ is ast.Load and nid.isupper() and PY_CONST_NAME_RE.match(nid):
+            _add_ref(scope_stack[-1], nid, aliases.get(nid, nid), "const_ref", node.lineno)
 
-        def visit_Constant(self, node: ast.Constant) -> None:
-            if check_routes and isinstance(node.value, str) and node.value.startswith(("/api/", "/vt/", "/v1/", "/v2/")):
-                for m in PY_ROUTE_RE.finditer(node.value):
-                    edges.append((m.group(1), "api_route", node.lineno))
+    def _h_attr(node: ast.Attribute) -> None:
+        attr = node.attr
+        if node.ctx.__class__ is ast.Load and attr.isupper() and PY_CONST_NAME_RE.match(attr):
+            base = _expr_tail(node.value)
+            qual = f"{base[1]}.{attr}" if base else attr
+            _add_ref(scope_stack[-1], attr, qual, "const_ref", node.lineno)
+        _walk(node.value)
 
-        def visit_ClassDef(self, node: ast.ClassDef) -> None:
-            for dec in node.decorator_list:
-                self.visit(dec)
-                info = _expr_tail(dec.func if isinstance(dec, ast.Call) else dec)
-                if info:
-                    _add_ref(self.caller, info[0], info[1], "decorator", getattr(dec, "lineno", node.lineno))
-            for base in node.bases:
-                info = _expr_tail(base)
-                if info:
-                    _add_ref(self.caller, info[0], info[1], "inherit", getattr(base, "lineno", node.lineno))
-            self.class_stack.append(node.name)
-            self.scope_stack.append(node.name)
-            for item in node.body:
-                self.visit(item)
-            self.scope_stack.pop()
-            self.class_stack.pop()
+    def _h_const(node: ast.Constant) -> None:
+        val = node.value
+        if val.__class__ is str and val.startswith(("/api/", "/vt/", "/v1/", "/v2/")):
+            ln = node.lineno
+            for m in PY_ROUTE_RE.finditer(val):
+                edges.append((m.group(1), "api_route", ln))
 
-        def _visit_fn(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
-            for dec in node.decorator_list:
-                self.visit(dec)
-                info = _expr_tail(dec.func if isinstance(dec, ast.Call) else dec)
-                if info:
-                    _add_ref(self.caller, info[0], info[1], "decorator", getattr(dec, "lineno", node.lineno))
-            qn = f"{self.class_stack[-1]}.{node.name}" if self.class_stack and self.caller == self.class_stack[-1] else node.name
-            self.scope_stack.append(qn)
-            for item in node.body:
-                self.visit(item)
-            self.scope_stack.pop()
+    def _h_class(node: ast.ClassDef) -> None:
+        caller = scope_stack[-1]
+        ln = node.lineno
+        for dec in node.decorator_list:
+            _walk(dec)
+            info = _expr_tail(dec.func if dec.__class__ is ast.Call else dec)
+            if info:
+                _add_ref(caller, info[0], info[1], "decorator", getattr(dec, "lineno", ln))
+        for base in node.bases:
+            info = _expr_tail(base)
+            if info:
+                _add_ref(caller, info[0], info[1], "inherit", getattr(base, "lineno", ln))
+        class_stack.append(node.name)
+        scope_stack.append(node.name)
+        for item in node.body:
+            _walk(item)
+        scope_stack.pop()
+        class_stack.pop()
 
-        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
-            self._visit_fn(node)
+    def _h_fn(node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        caller = scope_stack[-1]
+        ln = node.lineno
+        for dec in node.decorator_list:
+            _walk(dec)
+            info = _expr_tail(dec.func if dec.__class__ is ast.Call else dec)
+            if info:
+                _add_ref(caller, info[0], info[1], "decorator", getattr(dec, "lineno", ln))
+        qn = f"{class_stack[-1]}.{node.name}" if class_stack and caller == class_stack[-1] else node.name
+        scope_stack.append(qn)
+        for item in node.body:
+            _walk(item)
+        scope_stack.pop()
 
-        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
-            self._visit_fn(node)
-
-        def visit_Call(self, node: ast.Call) -> None:
-            fn = node.func
-            call_leaf = ""
-            if isinstance(fn, ast.Name):
-                call_leaf = fn.id
-                _add_ref(self.caller, fn.id, aliases.get(fn.id, fn.id), "call", node.lineno)
-            elif isinstance(fn, ast.Attribute):
-                call_leaf = fn.attr
-                if isinstance(fn.value, ast.Name):
-                    obj = fn.value.id
-                    if obj in ("self", "cls") and self.class_stack:
-                        _add_ref(self.caller, fn.attr, f"{self.class_stack[-1]}.{fn.attr}", "method_call", node.lineno)
-                    else:
-                        mapped = aliases.get(obj, obj)
-                        _add_ref(self.caller, fn.attr, f"{mapped}.{fn.attr}", "attr_call", node.lineno)
+    def _h_call(node: ast.Call) -> None:
+        fn = node.func
+        fnc = fn.__class__
+        caller = scope_stack[-1]
+        ln = node.lineno
+        call_leaf = ""
+        if fnc is ast.Name:
+            call_leaf = fn.id  # type: ignore[attr-defined]
+            _add_ref(caller, call_leaf, aliases.get(call_leaf, call_leaf), "call", ln)
+        elif fnc is ast.Attribute:
+            call_leaf = fn.attr  # type: ignore[attr-defined]
+            fval = fn.value  # type: ignore[attr-defined]
+            if fval.__class__ is ast.Name:
+                obj = fval.id
+                if obj in ("self", "cls") and class_stack:
+                    _add_ref(caller, call_leaf, f"{class_stack[-1]}.{call_leaf}", "method_call", ln)
                 else:
-                    _add_ref(self.caller, fn.attr, fn.attr, "attr_call", node.lineno)
+                    mapped = aliases.get(obj, obj)
+                    _add_ref(caller, call_leaf, f"{mapped}.{call_leaf}", "attr_call", ln)
+            else:
+                _add_ref(caller, call_leaf, call_leaf, "attr_call", ln)
 
-            if call_leaf in ("object", "setattr", "delattr", "getattr", "hasattr"):
-                is_dynamic_helper = (
-                    (isinstance(fn, ast.Name) and call_leaf in ("getattr", "setattr", "hasattr", "delattr"))
-                    or (isinstance(fn, ast.Attribute) and call_leaf in ("object", "setattr", "delattr"))
-                )
-                if is_dynamic_helper:
-                    attr_node: ast.AST | None = node.args[1] if len(node.args) >= 2 else None
-                    if attr_node is None:
-                        for kw in node.keywords:
-                            if kw.arg in ("attribute", "name"):
-                                attr_node = kw.value
-                                break
-                    if isinstance(attr_node, ast.Constant) and isinstance(attr_node.value, str):
-                        attr_name = attr_node.value.strip()
-                        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", attr_name):
-                            obj_info = _expr_tail(node.args[0]) if node.args else None
-                            qual = f"{obj_info[1]}.{attr_name}" if obj_info else attr_name
-                            _add_ref(self.caller, attr_name, qual, "dynamic_attr", node.lineno)
-            self._skip_const_nodes.add(id(fn))
-            try:
-                self.generic_visit(node)
-            finally:
-                self._skip_const_nodes.discard(id(fn))
+        if call_leaf in ("object", "setattr", "delattr", "getattr", "hasattr"):
+            is_dynamic_helper = (
+                (fnc is ast.Name and call_leaf in ("getattr", "setattr", "hasattr", "delattr"))
+                or (fnc is ast.Attribute and call_leaf in ("object", "setattr", "delattr"))
+            )
+            if is_dynamic_helper:
+                nargs = node.args
+                attr_node: ast.AST | None = nargs[1] if len(nargs) >= 2 else None
+                if attr_node is None:
+                    for kw in node.keywords:
+                        if kw.arg in ("attribute", "name"):
+                            attr_node = kw.value
+                            break
+                if attr_node is not None and attr_node.__class__ is ast.Constant and attr_node.value.__class__ is str:
+                    attr_name = attr_node.value.strip()
+                    if _DYNAMIC_IDENT_RE.fullmatch(attr_name):
+                        obj_info = _expr_tail(nargs[0]) if nargs else None
+                        qual = f"{obj_info[1]}.{attr_name}" if obj_info else attr_name
+                        _add_ref(caller, attr_name, qual, "dynamic_attr", ln)
 
-    _Visitor().visit(tree)
+        if fnc is ast.Attribute:
+            _walk(fn.value)  # type: ignore[attr-defined]
+        elif fnc is not ast.Name:
+            _walk(fn)
+        for arg_n in node.args:
+            _walk(arg_n)
+        for kw_n in node.keywords:
+            _walk(kw_n.value)
+
+    dispatch: dict[type, Any] = {
+        ast.Name: _h_name,
+        ast.Attribute: _h_attr,
+        ast.Call: _h_call,
+        ast.ClassDef: _h_class,
+        ast.FunctionDef: _h_fn,
+        ast.AsyncFunctionDef: _h_fn,
+        ast.Import: _h_import,
+        ast.ImportFrom: _h_import_from,
+    }
+    if check_routes:
+        dispatch[ast.Constant] = _h_const
+    else:
+        dispatch[ast.Constant] = None
+
+    dispatch_get = dispatch.get
+    leaf_types = _AST_LEAF_TYPES
+    child_cache = _AST_CHILD_FIELDS_CACHE
+    scalar_types = _SCALAR_TYPES
+
+    def _walk(node: ast.AST) -> None:
+        cls = node.__class__
+        if cls in dispatch:
+            handler = dispatch_get(cls)
+            if handler is not None:
+                handler(node)
+            return
+        if cls in leaf_types:
+            return
+        fields = child_cache.get(cls)
+        if fields is None:
+            fields = _child_fields_for(cls)
+        for fname in fields:
+            val = getattr(node, fname)
+            vc = val.__class__
+            if vc is list:
+                for item in val:
+                    if item is not None and not isinstance(item, scalar_types):
+                        _walk(item)
+            elif not isinstance(val, scalar_types):
+                _walk(val)
+
+    for stmt in tree.body:
+        _walk(stmt)
 
     if is_test_file:
         for target_rel, ln in imported_files:
@@ -1602,21 +1690,23 @@ def build_or_update_index(
     db_p = resolve_db_path(root_p, db_path)
     db_p.parent.mkdir(parents=True, exist_ok=True)
 
+    fresh_db = force or (not db_p.exists())
     if force and db_p.exists():
         for ext in ("", "-wal", "-shm"):
             Path(str(db_p) + ext).unlink(missing_ok=True)
 
     conn = sqlite3.connect(str(db_p))
     try:
-        _init_schema(conn)
+        _init_schema(conn, create_secondary_indexes=not fresh_db)
         prev_ver = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
         prev_cfg = conn.execute("SELECT value FROM meta WHERE key='config_hash'").fetchone()
         if (prev_ver and prev_ver[0] != INDEX_SCHEMA_VERSION) or (prev_cfg and prev_cfg[0] != cfg_hash):
             conn.close()
             for ext in ("", "-wal", "-shm"):
                 Path(str(db_p) + ext).unlink(missing_ok=True)
+            fresh_db = True
             conn = sqlite3.connect(str(db_p))
-            _init_schema(conn)
+            _init_schema(conn, create_secondary_indexes=False)
 
         existing = {
             row[0]: (row[1], row[2])
@@ -1744,6 +1834,8 @@ def build_or_update_index(
                 if executor is not None:
                     executor.shutdown(wait=True)
 
+        if fresh_db:
+            _ensure_secondary_indexes(conn)
         if is_fresh and len(to_update) >= 16:
             conn.execute("PRAGMA synchronous=NORMAL")
 

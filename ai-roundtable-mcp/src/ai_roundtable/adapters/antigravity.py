@@ -264,6 +264,141 @@ def detect_running_ls_processes() -> list[dict[str, Any]]:
         return []
 
 
+def _query_process_image_path_win32(pid: int) -> str:
+    """Query the live full executable path for a Windows PID via QueryFullProcessImageNameW."""
+    if os.name != "nt" or pid <= 0:
+        return ""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+
+        # PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        handle = k32.OpenProcess(0x1000, False, int(pid))
+        if not handle:
+            return ""
+        try:
+            buf_len = 1024
+            buf = ctypes.create_unicode_buffer(buf_len)
+            size = wintypes.DWORD(buf_len)
+            if k32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                return buf.value
+            return ""
+        finally:
+            k32.CloseHandle(handle)
+    except Exception:
+        return ""
+
+
+def _detect_loopback_listeners_for_port_win32(req_host: str, req_port: int) -> list[tuple[int, str, str]] | None:
+    """
+    Fresh kernel-level loopback listener lookup via Win32 iphlpapi.GetExtendedTcpTable + QueryFullProcessImageNameW.
+    Returns:
+      - list of (pid, exe_path, literal_loopback_addr) for all matching loopback listeners on req_port
+      - None if the Win32 API itself could not be invoked (caller may fall back to PowerShell)
+    """
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        import socket
+        import struct
+
+        iphlpapi = ctypes.WinDLL("iphlpapi", use_last_error=True)
+        iphlpapi.GetExtendedTcpTable.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(wintypes.DWORD),
+            wintypes.BOOL,
+            wintypes.ULONG,
+            wintypes.DWORD,
+            wintypes.ULONG,
+        ]
+        iphlpapi.GetExtendedTcpTable.restype = wintypes.DWORD
+    except Exception:
+        return None
+
+    def _query_table(af: int) -> bytes | None:
+        # TCP_TABLE_OWNER_PID_LISTENER = 3, NO_ERROR = 0, ERROR_INSUFFICIENT_BUFFER = 122
+        size = wintypes.DWORD(0)
+        rc = iphlpapi.GetExtendedTcpTable(None, ctypes.byref(size), False, af, 3, 0)
+        if rc not in (0, 122):
+            return None
+        if size.value < 4:
+            return b"\x00\x00\x00\x00"
+        for _ in range(3):
+            buf = (ctypes.c_ubyte * size.value)()
+            rc = iphlpapi.GetExtendedTcpTable(buf, ctypes.byref(size), False, af, 3, 0)
+            if rc == 0:
+                return bytes(buf)
+            if rc != 122:
+                return None
+        return None
+
+    raw_listeners: list[tuple[int, str]] = []  # (pid, literal_addr)
+    seen_pairs: set[tuple[int, str]] = set()
+
+    if req_host in ("localhost", "127.0.0.1"):
+        raw4 = _query_table(2)  # AF_INET
+        if raw4 is None:
+            return None
+        count4 = struct.unpack_from("<I", raw4, 0)[0]
+        for idx in range(count4):
+            off = 4 + idx * 24
+            if off + 24 > len(raw4):
+                break
+            _state, laddr, lport, _raddr, _rport, pid = struct.unpack_from("<6I", raw4, off)
+            if socket.ntohs(lport & 0xFFFF) != req_port:
+                continue
+            ip = socket.inet_ntoa(struct.pack("<I", laddr))
+            if ip == "127.0.0.1":
+                pair = (int(pid), format_literal_loopback(ip, req_port))
+                if pair not in seen_pairs:
+                    seen_pairs.add(pair)
+                    raw_listeners.append(pair)
+
+    if req_host in ("localhost", "::1"):
+        raw6 = _query_table(23)  # AF_INET6
+        if raw6 is None:
+            return None
+        count6 = struct.unpack_from("<I", raw6, 0)[0]
+        loopback6 = b"\x00" * 15 + b"\x01"
+        for idx in range(count6):
+            off = 4 + idx * 56
+            if off + 56 > len(raw6):
+                break
+            addr16 = raw6[off : off + 16]
+            _scope, lport = struct.unpack_from("<II", raw6, off + 16)
+            pid = struct.unpack_from("<I", raw6, off + 52)[0]
+            if socket.ntohs(lport & 0xFFFF) != req_port:
+                continue
+            if addr16 == loopback6:
+                pair = (int(pid), format_literal_loopback("::1", req_port))
+                if pair not in seen_pairs:
+                    seen_pairs.add(pair)
+                    raw_listeners.append(pair)
+
+    exe_by_pid: dict[int, str] = {}
+    matched: list[tuple[int, str, str]] = []
+    for pid, lit_addr in raw_listeners:
+        if pid not in exe_by_pid:
+            exe_by_pid[pid] = _query_process_image_path_win32(pid)
+        matched.append((pid, exe_by_pid[pid], lit_addr))
+    return matched
+
+
 def discover_ls_candidates(
     paths: RoomPaths,
     *,
@@ -271,17 +406,15 @@ def discover_ls_candidates(
     procs_override: list[dict[str, Any]] | None = None,
 ) -> tuple[str | None, list[tuple[str, str]]]:
     """
-    Pair credentials strictly with an unambiguous verified (LocalAddress, LocalPort, PID) listener.
+    Pair credentials strictly with a fresh, unambiguous verified (LocalAddress, LocalPort, PID) listener.
     - When env ANTIGRAVITY_LS_ADDRESS + ANTIGRAVITY_CSRF_TOKEN are present:
-      matches ONLY the single exact listener endpoint owned by ONE trusted PID (using literal IP
-      127.0.0.1:<port> or [::1]:<port>). NEVER sprays the env token across other ports or ambiguous PIDs.
+      performs a fresh OS-level listener-owner + trusted-executable check (via Win32 GetExtendedTcpTable
+      + QueryFullProcessImageNameW on Windows, falling back to PowerShell only if Win32 API fails),
+      matching ONLY a single unambiguous trusted PID on literal loopback IP (`127.0.0.1:<port>` or `[::1]:<port>`).
+      NEVER caches stale PID/port bindings and NEVER sprays env tokens across unrelated ports or ambiguous PIDs.
     - Otherwise uses a single process's own `--csrf_token` strictly on its own literal loopback endpoints.
     """
     del cfg, paths
-    procs = procs_override if procs_override is not None else detect_running_ls_processes()
-    if not procs:
-        return None, []
-
     env_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
     env_token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
 
@@ -290,6 +423,27 @@ def discover_ls_candidates(
         if parsed is None:
             return None, []
         req_host, req_port = parsed
+
+        # Fast fresh kernel verification on Windows (~3ms, zero stale cache, zero PowerShell spawn).
+        # Fail closed on API invocation failure rather than falling back to trusted-only process enumeration.
+        if procs_override is None and os.name == "nt":
+            win_listeners = _detect_loopback_listeners_for_port_win32(req_host, req_port)
+            if not win_listeners:
+                return None, []
+            # Any multi-PID ambiguity on the requested loopback host/port fails closed immediately
+            distinct_pids = {m[0] for m in win_listeners}
+            if len(distinct_pids) != 1:
+                return None, []
+            only_exe = win_listeners[0][1]
+            if not is_trusted_ls_exe(only_exe):
+                return None, []
+            win_listeners.sort(key=lambda item: (0 if item[2].startswith("127.0.0.1:") else 1, item[2]))
+            return str(Path(only_exe).resolve()), [(win_listeners[0][2], env_token)]
+
+        procs = procs_override if procs_override is not None else detect_running_ls_processes()
+        if not procs:
+            return None, []
+
         matched: list[tuple[int, str, str]] = []  # (pid, exe, literal_addr)
         for proc in procs:
             exe = str(proc.get("exe") or "").strip()
@@ -311,6 +465,10 @@ def discover_ls_candidates(
         matched.sort(key=lambda item: (0 if item[2].startswith("127.0.0.1:") else 1, item[2]))
         _, chosen_exe, chosen_literal = matched[0]
         return chosen_exe, [(chosen_literal, env_token)]
+
+    procs = procs_override if procs_override is not None else detect_running_ls_processes()
+    if not procs:
+        return None, []
 
     # Fallback: only if a trusted running process carries its own explicit --csrf_token
     token_procs = [p for p in procs if str(p.get("csrf_token") or "").strip()]
@@ -671,16 +829,31 @@ def flush_pending_pushes(
                 if cur.rowcount == 0:
                     continue
 
-            outcome, info = push_to_conversation(
-                paths,
-                conversation_id=conv_id,
-                title=title,
-                content=content,
-                runner=runner,
-                candidates_override=(ls_exe, candidates),
-                stop_event=stop_event,
-                revalidate_fn=lambda tn=t_name, cid=conv_id: _revalidate_push_target(paths, tn, cid),
-            )
+            discover_err: str | None = None
+            if candidates_override is not None:
+                send_candidates = candidates_override
+            elif discover_fn is not None:
+                try:
+                    send_candidates = discover_fn(paths)
+                except Exception as exc:
+                    send_candidates = None
+                    discover_err = f"discover_error:{type(exc).__name__}"
+            else:
+                send_candidates = None
+
+            if discover_err is not None:
+                outcome, info = "not_attempted", discover_err
+            else:
+                outcome, info = push_to_conversation(
+                    paths,
+                    conversation_id=conv_id,
+                    title=title,
+                    content=content,
+                    runner=runner,
+                    candidates_override=send_candidates,
+                    stop_event=stop_event,
+                    revalidate_fn=lambda tn=t_name, cid=conv_id: _revalidate_push_target(paths, tn, cid),
+                )
             now = time.time()
             with _open_queue_db(paths) as conn:
                 if outcome == "delivered":

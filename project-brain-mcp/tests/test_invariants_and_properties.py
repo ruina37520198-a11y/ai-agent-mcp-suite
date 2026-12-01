@@ -237,6 +237,59 @@ class ProjectBrainInvariantTests(unittest.TestCase):
                 self.assertEqual(got_mode, mode)
                 self.assertEqual(got_msg, msg)
 
+    def test_unicode_casefold_search_and_secondary_index_recovery(self) -> None:
+        import sqlite3
+        from project_brain.briefing import search_code
+        from project_brain.indexer import build_or_update_index
+
+        expected_indexes = {
+            "idx_symbols_name",
+            "idx_symbols_file",
+            "idx_edges_src",
+            "idx_edges_dst",
+            "idx_doc_sec_file",
+            "idx_symrefs_target",
+            "idx_symrefs_file",
+        }
+
+        def _get_indexes(db: Path) -> set[str]:
+            conn = sqlite3.connect(str(db))
+            try:
+                return {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()}
+            finally:
+                conn.close()
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".project-brain.json").write_text('{"preset":"default"}\n', encoding="utf-8")
+            (root / "addr.py").write_text("STREET = 'Straße'\nASCII_KEY = 'hello_world'\n", encoding="utf-8")
+            db = root / ".project-brain" / "brain.db"
+
+            # Fresh build creates all 7 secondary indexes
+            build_or_update_index(root, db_path=db, force=False)
+            self.assertTrue(expected_indexes.issubset(_get_indexes(db)))
+
+            # Unicode casefold: STRASSE must match Straße when case_sensitive=False, not when True
+            ci_hits = search_code(root, "STRASSE", case_sensitive=False, db_path=db)
+            self.assertEqual(ci_hits["count"], 1)
+            cs_hits = search_code(root, "STRASSE", case_sensitive=True, db_path=db)
+            self.assertEqual(cs_hits["count"], 0)
+
+            # Forced rebuild preserves all 7 secondary indexes
+            build_or_update_index(root, db_path=db, force=True)
+            self.assertTrue(expected_indexes.issubset(_get_indexes(db)))
+
+            # Simulate interrupted fresh build (drop secondary indexes), then incremental update must recover them
+            conn = sqlite3.connect(str(db))
+            for idx_name in expected_indexes:
+                conn.execute(f"DROP INDEX IF EXISTS {idx_name}")
+            conn.commit()
+            conn.close()
+            self.assertFalse(expected_indexes.issubset(_get_indexes(db)))
+
+            build_or_update_index(root, db_path=db, force=False)
+            self.assertTrue(expected_indexes.issubset(_get_indexes(db)))
+
 
 if __name__ == "__main__":
     unittest.main()
