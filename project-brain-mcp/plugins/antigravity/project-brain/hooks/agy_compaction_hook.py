@@ -193,24 +193,31 @@ def _read_json(path: Path) -> dict[str, Any] | None:
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    raw_bytes = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8", errors="replace")
     tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    try:
+        tmp.write_bytes(raw_bytes)
+        os.replace(tmp, path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
-def _capture_git_snapshot_lazy(root: Path, timeout_sec: float = 1.5) -> dict[str, Any]:
+def _capture_git_snapshot_lazy(root: Path, timeout_sec: float = 1.0) -> dict[str, Any]:
     import subprocess
 
     def _run(args: list[str]) -> str:
         try:
-            proc = subprocess.run(
-                ["git", "-C", str(root), *args],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout_sec,
-            )
+            kwargs: dict[str, Any] = {
+                "capture_output": True,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "timeout": timeout_sec,
+            }
+            if os.name == "nt":
+                kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+            proc = subprocess.run(["git", "-C", str(root), *args], **kwargs)
             return proc.stdout.strip() if proc.returncode == 0 else ""
         except Exception:
             return ""
@@ -457,17 +464,19 @@ def evaluate_pre_invocation(payload: dict[str, Any], *, now_ts: float | None = N
 
 def main() -> int:
     try:
-        raw = sys.stdin.read()
+        raw_bytes = sys.stdin.buffer.read()
+        raw = raw_bytes.decode("utf-8", errors="replace")
         payload = json.loads(raw) if raw.strip() else {}
         if not isinstance(payload, dict):
             payload = {}
         result = evaluate_pre_invocation(payload)
-        sys.stdout.write(json.dumps(result, ensure_ascii=False))
-        sys.stdout.flush()
+        out_bytes = json.dumps(result, ensure_ascii=True).encode("ascii")
+        sys.stdout.buffer.write(out_bytes)
+        sys.stdout.buffer.flush()
     except Exception:
         # Strict fail-open: never block or crash the agent execution loop.
-        sys.stdout.write("{}")
-        sys.stdout.flush()
+        sys.stdout.buffer.write(b"{}")
+        sys.stdout.buffer.flush()
     return 0
 
 

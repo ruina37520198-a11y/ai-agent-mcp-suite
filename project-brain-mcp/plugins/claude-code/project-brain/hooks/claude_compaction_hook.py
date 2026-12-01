@@ -70,9 +70,14 @@ def _read_json(path: Path) -> dict[str, Any] | None:
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    raw_bytes = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8", errors="replace")
     tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    try:
+        tmp.write_bytes(raw_bytes)
+        os.replace(tmp, path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _capture_git_snapshot(root: Path) -> dict[str, Any]:
@@ -184,14 +189,14 @@ def handle_claude_event(payload: dict[str, Any], mode: str) -> str:
 def main() -> int:
     try:
         mode = sys.argv[1] if len(sys.argv) > 1 else ""
-        raw = sys.stdin.read()
+        raw = sys.stdin.buffer.read().decode("utf-8", errors="replace")
         payload = json.loads(raw) if raw.strip() else {}
         if not isinstance(payload, dict):
             payload = {}
         out = handle_claude_event(payload, mode)
         if out:
-            sys.stdout.write(out)
-            sys.stdout.flush()
+            sys.stdout.buffer.write(out.encode("utf-8", errors="replace"))
+            sys.stdout.buffer.flush()
     except Exception:
         pass
     return 0

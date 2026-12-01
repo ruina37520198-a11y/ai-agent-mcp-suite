@@ -335,6 +335,68 @@ class HandoffAndHookTests(unittest.TestCase):
         self.claude_hook.handle_claude_event({"cwd": str(self.root), "session_id": sid}, "pre-compact")
         self.assertEqual(load_handoff(self.root, slot=slot)["handoff"]["kind"], "manual")
 
+    def test_agy_hook_surrogates_and_non_utf8_console_encoding(self):
+        transcript = Path(self._tmp.name) / "unicode_transcript.jsonl"
+        conv_u = "uuuuuuuu-1111-2222-3333-444444444444"
+        slot_u = slot_from_conversation_id(conv_u)
+        entries = [{"step_index": 1, "type": "PLANNER_RESPONSE", "model": "claude-opus", "input_tokens": 10000, "cache_read_tokens": 0}]
+        _write_transcript(transcript, entries)
+
+        # Unpaired UTF-16 surrogate in lastUserInput must NOT crash or leave 0-byte .tmp files!
+        payload = {
+            "conversationId": conv_u,
+            "workspacePaths": [str(self.root)],
+            "transcriptPath": str(transcript),
+            "modelName": "claude-opus",
+            "lastUserInput": "中文測試\ud83d未配對代理字元",
+        }
+        self.assertEqual(self.agy_hook.evaluate_pre_invocation(payload), {})
+
+        entries.append({"step_index": 40, "type": "PLANNER_RESPONSE", "model": "claude-opus", "input_tokens": 5000, "cache_read_tokens": 168000})
+        _write_transcript(transcript, entries)
+        # Turn 1: pre-compaction nudge
+        self.assertIn("injectSteps", self.agy_hook.evaluate_pre_invocation(payload))
+        # Turn 2: auto_fallback write with unpaired surrogate
+        entries.append({"step_index": 42, "type": "PLANNER_RESPONSE", "model": "claude-opus", "input_tokens": 6000, "cache_read_tokens": 170000})
+        _write_transcript(transcript, entries)
+        self.assertEqual(self.agy_hook.evaluate_pre_invocation(payload), {})
+
+        fb = load_handoff(self.root, slot=slot_u)
+        self.assertTrue(fb["found"])
+        self.assertEqual(fb["handoff"]["kind"], "auto_fallback")
+        # Zero orphaned .tmp files
+        hdir = resolve_handoffs_dir(self.root)
+        self.assertEqual(list(hdir.glob("*.tmp.*")), [])
+
+        # Subprocess execution with PYTHONUTF8 unset (e.g. Windows cp950) + raw UTF-8 CJK/emoji on stdin/stdout!
+        save_handoff(self.root, slot=slot_u, goal="這是一個含 🚀 與简体中文的測試", include_git=False)
+        entries.append({"step_index": 50, "type": "CHECKPOINT", "input_tokens": 3000, "cache_read_tokens": 175000, "created_at": "2026-12-01T04:00:00Z"})
+        _write_transcript(transcript, entries)
+        env = {k: v for k, v in os.environ.items() if k.upper() not in ("PYTHONUTF8", "PYTHONIOENCODING")}
+        plugin_dir = ROOT / "plugins" / "antigravity" / "project-brain"
+        raw_in = json.dumps(
+            {
+                "conversationId": conv_u,
+                "workspacePaths": [str(self.root)],
+                "transcriptPath": str(transcript),
+                "modelName": "claude-opus",
+                "lastUserInput": "繼續處理🚀简体中文",
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        proc = subprocess.run(
+            [sys.executable, "-B", "hooks/agy_compaction_hook.py"],
+            cwd=str(plugin_dir),
+            input=raw_in,
+            env=env,
+            capture_output=True,
+            timeout=5,
+        )
+        self.assertEqual(proc.returncode, 0)
+        parsed_out = json.loads(proc.stdout.decode("utf-8"))
+        self.assertIn("injectSteps", parsed_out)
+        self.assertIn("🚀", parsed_out["injectSteps"][0]["systemMessage"]["systemMessage"])
+
 
 if __name__ == "__main__":
     unittest.main()
