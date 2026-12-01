@@ -409,16 +409,26 @@ def evaluate_pre_invocation(payload: dict[str, Any], *, now_ts: float | None = N
         state["learned_thresholds"] = learned
         _atomic_write_json(state_path, state)
         if not fresh_manual:
+            root_str = str(root).replace("\\", "\\\\")
             sys_msg = (
-                f"[Project Brain Pre-Compaction Notice]\n"
-                f"Active prompt context is ~{pct}% ({prompt_tokens:,} / ~{threshold:,} tokens) of the compaction threshold.\n"
-                f"Before continuing heavy work or ending this turn, call `brain_handoff` with:\n"
-                f"- `action`: \"save\"\n"
-                f"- `slot`: \"{slot}\"\n"
-                f"- concise `goal`, `verified`, `in_progress`, `dead_ends`, `next_steps`, `constraints`, and `files`.\n"
-                f"This snapshot will be injected automatically right after compaction."
+                f"[Project Brain Pre-Compaction Notice — Action Required Now]\n"
+                f"Active prompt context is ~{pct}% ({prompt_tokens:,} / ~{threshold:,} tokens). "
+                f"Compaction will trigger soon and drop working details.\n"
+                f"Do NOT defer: in THIS turn (parallel with your next tool call or right before replying), "
+                f"save a concise structured handoff via `call_mcp_tool` (no schema read needed):\n"
+                f"  ServerName=\"project-brain\", ToolName=\"brain_handoff\", Arguments={{\n"
+                f"    \"action\": \"save\", \"slot\": \"{slot}\", \"root\": \"{root_str}\",\n"
+                f"    \"goal\": \"<active goal & scope>\",\n"
+                f"    \"verified\": [\"<tested/confirmed facts or edits>\"],\n"
+                f"    \"in_progress\": [\"<unverified work or blockers>\"],\n"
+                f"    \"dead_ends\": [\"<disproven paths not to retry>\"],\n"
+                f"    \"next_steps\": [\"<exact next command or file:line>\"],\n"
+                f"    \"constraints\": [\"<user rules/redlines>\"],\n"
+                f"    \"files\": [\"<key repo-relative paths>\"]\n"
+                f"  }}\n"
+                f"This snapshot will be auto-restored into your very first turn after compaction."
             )
-            badge = f"Project Brain：上下文已達約 {pct}% 壓縮預警水位，已提醒代理先行寫入交接快照。"
+            badge = f"Project Brain：上下文已達約 {pct}% 壓縮預警水位，已要求代理本輪先寫入結構化交接快照。"
             return _inject_step(sys_msg, badge)
         return {}
 
