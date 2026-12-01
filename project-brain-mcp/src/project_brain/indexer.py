@@ -52,9 +52,12 @@ JS_API_LIT_RE = re.compile(r"""[`'"](/(?:api|v\d+|vt)/[A-Za-z0-9_./${}-]+)[`'"]"
 I18N_KEY_RE = re.compile(r"""(?:data-i18n\s*=\s*["']|\bt\s*\(\s*["'])([A-Za-z0-9_.-]+)["']""")
 
 CS_NS_RE = re.compile(r"^[ \t]*namespace\s+([A-Za-z_][A-Za-z0-9_.]*)", re.MULTILINE)
-CS_USING_RE = re.compile(r"^[ \t]*using\s+([A-Za-z_][A-Za-z0-9_.]*)\s*;", re.MULTILINE)
-CS_TYPE_RE = re.compile(r"^[ \t]*(?:public|internal|private|protected)?[ \t]*(?:static|abstract|sealed|partial)?[ \t]*(?:class|struct|interface|enum|record)\s+([A-Za-z_][A-Za-z0-9_]*)", re.MULTILINE)
-CS_METHOD_RE = re.compile(r"^[ \t]*(?:public|protected|internal)[ \t]+(?:static[ \t]+|async[ \t]+|virtual[ \t]+|override[ \t]+)*(?:[A-Za-z0-9_<>,\[\]?]+)[ \t]+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)", re.MULTILINE)
+CS_USING_RE = re.compile(r"^[ \t]*using\s+(?:static\s+)?(?:[A-Za-z_][A-Za-z0-9_]*\s*=\s*)?([A-Za-z_][A-Za-z0-9_.]*)\s*;", re.MULTILINE)
+CS_TYPE_RE = re.compile(r"^[ \t]*(?:(?:public|internal|private|protected)\s+)?(?:(?:static|abstract|sealed|partial|readonly|ref)\s+)*(?:class|struct|interface|enum|record)\s+([A-Za-z_][A-Za-z0-9_]*)", re.MULTILINE)
+CS_METHOD_RE = re.compile(r"^[ \t]*(?:public|protected|internal|private)[ \t]+(?:static[ \t]+|async[ \t]+|virtual[ \t]+|override[ \t]+|sealed[ \t]+|extern[ \t]+)*(?:[A-Za-z0-9_<>,\[\]?]+)[ \t]+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)", re.MULTILINE)
+SHADER_NAME_RE = re.compile(r'^[ \t]*Shader\s+"([^"]+)"', re.MULTILINE)
+SHADER_FN_RE = re.compile(r"^[ \t]*(?:void|bool|int|uint|half\d?|float\d?(?:x\d)?|fixed\d?|vec\d|mat\d|struct\s+\w+|[A-Z][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)\s*(?::\s*[A-Za-z0-9_]+\s*)?\{", re.MULTILINE)
+_SHADER_EXTS = frozenset({".hlsl", ".shader", ".cginc", ".compute", ".glsl", ".wgsl", ".lilblock", ".lilcontainer"})
 
 GO_PKG_RE = re.compile(r"^[ \t]*package\s+([A-Za-z_][A-Za-z0-9_]*)", re.MULTILINE)
 GO_TYPE_RE = re.compile(r"^[ \t]*type\s+([A-Za-z_][A-Za-z0-9_]*)[ \t]+(?:struct|interface)", re.MULTILINE)
@@ -197,7 +200,12 @@ def _iter_repo_files(root_p: Path, cfg: dict[str, Any]) -> list[tuple[str, Path,
     exclude_dirs = {str(d).casefold() for d in idx_cfg.get("exclude_dirs", [])}
     exclude_globs = [str(g) for g in idx_cfg.get("exclude_globs", []) if str(g).strip()]
     include_roots = {str(r).replace("\\", "/").strip("/").casefold() for r in idx_cfg.get("include_roots", []) if str(r).strip()}
-    indexed_exts = {str(e).casefold() for e in idx_cfg.get("extensions", [])}
+    indexed_exts = {
+        (s if s.startswith(".") else f".{s}")
+        for raw_e in (*idx_cfg.get("extensions", []), *idx_cfg.get("extra_extensions", []))
+        for s in (str(raw_e).strip().casefold(),)
+        if s
+    }
     max_bytes = int(idx_cfg.get("max_file_kb", 512)) * 1024
     respect_gi = bool(idx_cfg.get("respect_gitignore", True))
     gi_rules = _load_gitignore_rules(root_p) if respect_gi else []
@@ -739,6 +747,7 @@ def _extract_brace_lang_refs(
 
     is_go = "go_type" in class_kinds
     is_web = "js_class" in class_kinds
+    is_cs = "cs_type" in class_kinds
     for ln, line in enumerate(masked_lines, 1):
         has_call_delim = "(" in line or "{" in line or (is_go and "[" in line)
         has_upper = bool(_HAS_UPPER_RE.search(line))
@@ -765,6 +774,8 @@ def _extract_brace_lang_refs(
                         _add_line(fn, f"{owner_cls}.{fn}", "method_call")
                     else:
                         _add_line(fn, f"{obj}.{fn}", "attr_call")
+                        if is_cs and obj and obj[0].isupper() and obj not in _TYPE_REF_SKIP:
+                            _add_line(obj, obj, "type_ref")
             if "(" in line:
                 for m in _BRACE_BARE_CALL_RE.finditer(line):
                     pos = m.start(1)
@@ -828,6 +839,21 @@ def _extract_brace_lang_refs(
                         ident = m.group(1)
                         if ident not in _TYPE_REF_SKIP and ident not in line_added:
                             _add_line(ident, ident, r_kind)
+                elif is_cs:
+                    stripped = line.lstrip()
+                    if stripped.startswith("namespace "):
+                        pass
+                    elif stripped.startswith("using ") and "(" not in stripped:
+                        if stripped.startswith("using static "):
+                            tail = stripped[len("using static ") :].split(";", 1)[0].strip()
+                            leaf_ty = tail.rsplit(".", 1)[-1].strip()
+                            if leaf_ty and leaf_ty[0].isupper() and leaf_ty not in _TYPE_REF_SKIP and leaf_ty not in line_added:
+                                _add_line(leaf_ty, tail, "import_ref")
+                    else:
+                        for m in _JS_UPPER_IDENT_RE.finditer(line):
+                            ident = m.group(1)
+                            if ident not in _TYPE_REF_SKIP and ident not in line_added:
+                                _add_line(ident, ident, "type_ref")
     return refs
 
 
@@ -1514,6 +1540,23 @@ def _parse_markdown(rel: str, tier: str, text: str, sha: str, issue_id_re: re.Pa
     return sections, issues, title
 
 
+def _parse_shader(rel: str, text: str) -> tuple[list[tuple], str]:
+    symbols: list[tuple] = []
+    lines = text.splitlines()
+    masked = _strip_brace_comments_and_strings(lines)
+    lstarts = _line_starts(text)
+    m_sh = SHADER_NAME_RE.search(text)
+    title = m_sh.group(1).strip() if m_sh else Path(rel).name
+    for m in SHADER_FN_RE.finditer(text):
+        name = m.group(1)
+        if name in _REF_SKIP_NAMES:
+            continue
+        ln = bisect_right(lstarts, m.start())
+        end_ln = _find_brace_end_line(masked, ln)
+        symbols.append((name, name, "shader_fn", ln, end_ln, f"{name}({m.group(2).strip()})", ""))
+    return symbols, title
+
+
 def _parse_shell_script(rel: str, ext: str, text: str) -> tuple[list[tuple], str]:
     symbols: list[tuple] = []
     lines = text.splitlines()
@@ -1683,6 +1726,8 @@ def build_or_update_index(
                                 syms, eds, refs, title = _parse_rust(rel, text)
                             elif ext in (".ps1", ".sh"):
                                 syms, title = _parse_shell_script(rel, ext, text)
+                            elif ext in _SHADER_EXTS:
+                                syms, title = _parse_shader(rel, text)
                             elif ext in (".json", ".toml", ".yaml", ".yml"):
                                 syms, eds, title = _parse_config_doc(rel, ext, text)
                             if syms:

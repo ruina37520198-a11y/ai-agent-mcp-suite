@@ -25,6 +25,7 @@ from project_brain.briefing import (
 )
 from project_brain.config import list_presets, load_config, resolve_root
 from project_brain.guard import run_guard
+from project_brain.handoff import clear_handoff, list_handoffs, load_handoff, save_handoff
 from project_brain.indexer import build_or_update_index
 
 SERVER_INFO = {"name": "project-brain", "version": __version__}
@@ -290,6 +291,38 @@ _BASE_TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {},
+        },
+    },
+    {
+        "name": "brain_handoff",
+        "description": "Save, load, list, or clear a compact per-session structured handoff checkpoint (goal, verified facts, dead ends, next steps, constraints, plus automatic git/claims snapshot) to survive context compaction or cross-session handovers.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["save", "load", "list", "clear"],
+                    "default": "load",
+                    "description": "Operation to perform on the handoff store.",
+                },
+                "slot": {
+                    "type": "string",
+                    "default": "default",
+                    "description": "Per-conversation or task slot name (e.g. conv-xxxxxxxxxx or 'default').",
+                },
+                "goal": {"type": "string", "description": "Active goal and hard scope boundaries (for save)."},
+                "verified": {"type": "array", "items": {"type": "string"}, "description": "Completed and verified edits/tests/facts (for save)."},
+                "in_progress": {"type": "array", "items": {"type": "string"}, "description": "Unverified or ongoing work and current blockers (for save)."},
+                "dead_ends": {"type": "array", "items": {"type": "string"}, "description": "Disproven paths or traps not to retry after compaction (for save)."},
+                "next_steps": {"type": "array", "items": {"type": "string"}, "description": "Exact next action, command, or file:line to resume immediately (for save)."},
+                "constraints": {"type": "array", "items": {"type": "string"}, "description": "User preferences, formatting rules, or safety redlines (for save)."},
+                "files": {"type": "array", "items": {"type": "string"}, "description": "Key repo-relative file paths touched or under investigation (for save)."},
+                "note": {"type": "string", "description": "Optional brief extra note (for save)."},
+                "include_git": {"type": "boolean", "default": True, "description": "Attach automatic git branch/status/diff-stat snapshot on save."},
+                "fallback_default": {"type": "boolean", "default": False, "description": "On load, fall back to 'default' slot if requested slot is missing."},
+                "include_live_git": {"type": "boolean", "default": False, "description": "On load, also capture current live git status alongside saved snapshot."},
+                "limit": {"type": "integer", "default": 20, "description": "Maximum slots to return on list."},
+            },
         },
     },
 ]
@@ -561,6 +594,35 @@ def _dispatch_tool(root: Path, db_path: Path | None, name: str, args: dict[str, 
             "custom_guard_rule_ids": [r.get("id") for r in cfg.get("guard", {}).get("custom_rules", []) if isinstance(r, dict)],
             "active_tiers": cfg.get("docs", {}).get("active_tiers", []),
         }
+    if name == "brain_handoff":
+        action = str(args.get("action") or "load").strip().lower()
+        slot = str(args.get("slot") or "default")
+        if action == "save":
+            return save_handoff(
+                target_root,
+                slot=slot,
+                goal=str(args.get("goal") or ""),
+                verified=args.get("verified"),
+                in_progress=args.get("in_progress"),
+                dead_ends=args.get("dead_ends"),
+                next_steps=args.get("next_steps"),
+                constraints=args.get("constraints"),
+                files=args.get("files"),
+                note=str(args.get("note") or ""),
+                include_git=bool(args.get("include_git", True)),
+            )
+        if action == "load":
+            return load_handoff(
+                target_root,
+                slot=slot,
+                fallback_default=bool(args.get("fallback_default", False)),
+                include_live_git=bool(args.get("include_live_git", False)),
+            )
+        if action == "list":
+            return list_handoffs(target_root, limit=int(args.get("limit", 20)))
+        if action == "clear":
+            return clear_handoff(target_root, slot=slot)
+        raise BrainError(f"Unsupported brain_handoff action: {action!r} (expected save|load|list|clear)")
     raise KeyError(f"Unknown tool: {name}")
 
 

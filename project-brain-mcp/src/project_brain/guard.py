@@ -59,6 +59,21 @@ def _git_changed_paths(root: Path, staged_only: bool = False) -> tuple[list[str]
     return [p for p in items if p], None
 
 
+def _git_head_blob_size(root: Path, rel_posix: str) -> int | None:
+    """Return byte size of rel_posix at HEAD, or None if untracked/new/unavailable."""
+    cmd = ["git", "-c", "core.quotepath=false", "-C", str(root), "cat-file", "-s", f"HEAD:{rel_posix}"]
+    try:
+        res = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+    except Exception:
+        return None
+    if res.returncode != 0:
+        return None
+    try:
+        return int(res.stdout.decode("ascii", errors="replace").strip())
+    except ValueError:
+        return None
+
+
 def _git_staged_bytes(root: Path, rel_posix: str) -> tuple[bytes | None, str | None]:
     cmd = ["git", "-c", "core.quotepath=false", "-C", str(root), "show", f":{rel_posix}"]
     try:
@@ -124,6 +139,7 @@ def run_guard(
     scan_secrets = bool(guard_cfg.get("scan_secrets", True))
     scan_personal = bool(guard_cfg.get("scan_personal_paths", True))
     max_bytes = int(guard_cfg.get("max_file_kb", 1024)) * 1024
+    max_file_kb_ignore = [str(g) for g in guard_cfg.get("max_file_kb_ignore", [])]
     text_exts = {str(e).casefold() for e in guard_cfg.get("text_extensions", [])}
     active_claims = list_claims(root_p)
 
@@ -178,12 +194,39 @@ def run_guard(
                 continue
 
         if len(raw) > max_bytes:
-            violations.append({
-                "path": rel_posix,
-                "rule": "max_file_kb",
-                "detail": f"File size {len(raw) // 1024} KB exceeds guard.max_file_kb ({max_bytes // 1024} KB).",
-            })
-            continue
+            if match_any_glob(rel_posix, max_file_kb_ignore):
+                pass
+            elif staged_only:
+                head_size = _git_head_blob_size(root_p, rel_posix)
+                delta = (len(raw) - head_size) if head_size is not None else None
+                inc_tolerance = max(65536, max_bytes // 10)
+                if head_size is not None and head_size > max_bytes and delta is not None and delta <= inc_tolerance:
+                    warnings.append({
+                        "path": rel_posix,
+                        "rule": "max_file_kb_preexisting",
+                        "detail": (
+                            f"Pre-existing large file ({len(raw) // 1024} KB; HEAD was {head_size // 1024} KB, "
+                            f"delta {delta:+d} B) exceeds guard.max_file_kb ({max_bytes // 1024} KB); "
+                            "downgraded to warning for small incremental diff."
+                        ),
+                    })
+                else:
+                    violations.append({
+                        "path": rel_posix,
+                        "rule": "max_file_kb",
+                        "detail": f"File size {len(raw) // 1024} KB exceeds guard.max_file_kb ({max_bytes // 1024} KB).",
+                    })
+                    continue
+            else:
+                violations.append({
+                    "path": rel_posix,
+                    "rule": "max_file_kb",
+                    "detail": f"File size {len(raw) // 1024} KB exceeds guard.max_file_kb ({max_bytes // 1024} KB).",
+                })
+                continue
+            # Avoid regex-scanning huge multi-megabyte ignored/grandfathered blobs.
+            if len(raw) > 4 * 1024 * 1024:
+                continue
 
         text = raw.decode("utf-8-sig", errors="ignore")
 

@@ -105,6 +105,54 @@ class GuardAndClaimsTests(unittest.TestCase):
         self.assertTrue(rel["ok"])
         self.assertTrue(claim_scope(self.root, owner="agent-b", paths=["src/auth/login.py"])["ok"])
 
+    def test_max_file_kb_preexisting_staged_downgrade_and_ignore_globs(self):
+        import json
+
+        # Lower max_file_kb to 8 KB in test config for fast deterministic verification
+        cfg_path = self.root / ".project-brain.json"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else {"preset": "default"}
+        cfg.setdefault("guard", {})["max_file_kb"] = 8
+        cfg["guard"]["max_file_kb_ignore"] = ["Data/Ignored/**"]
+        cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+
+        subprocess.run(["git", "init"], cwd=self.root, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=self.root, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=self.root, check=True, capture_output=True)
+
+        # Commit a pre-existing 10 KB JSON file into HEAD
+        base_payload = json.dumps({"items": ["x" * 100 for _ in range(100)]})
+        self._put("Data/Locales/en/web_assets.json", base_payload)
+        subprocess.run(["git", "add", ".project-brain.json", "Data/Locales/en/web_assets.json"], cwd=self.root, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=self.root, check=True, capture_output=True)
+
+        # 1) Small incremental edit (+200 B) on pre-existing >max_file_kb file -> warning, ok=True!
+        self._put("Data/Locales/en/web_assets.json", base_payload + "\n/* small edit */\n")
+        subprocess.run(["git", "add", "Data/Locales/en/web_assets.json"], cwd=self.root, check=True, capture_output=True)
+        res_small = run_guard(self.root, staged_only=True)
+        self.assertTrue(res_small["ok"], res_small)
+        self.assertIn("max_file_kb_preexisting", {w["rule"] for w in res_small["warnings"]})
+
+        # 2) Large sudden bloat (+80 KB) on pre-existing large file -> still a blocking violation!
+        self._put("Data/Locales/en/web_assets.json", base_payload + ("y" * 80000))
+        subprocess.run(["git", "add", "Data/Locales/en/web_assets.json"], cwd=self.root, check=True, capture_output=True)
+        res_bloat = run_guard(self.root, staged_only=True)
+        self.assertFalse(res_bloat["ok"])
+        self.assertIn("max_file_kb", {v["rule"] for v in res_bloat["violations"]})
+
+        # 3) Explicit guard.max_file_kb_ignore allows new >max_file_kb file, while still scanning secrets!
+        subprocess.run(["git", "reset", "HEAD", "Data/Locales/en/web_assets.json"], cwd=self.root, check=True, capture_output=True)
+        self._put("Data/Ignored/big.json", json.dumps({"pad": "z" * 12000}))
+        subprocess.run(["git", "add", "Data/Ignored/big.json"], cwd=self.root, check=True, capture_output=True)
+        res_ign = run_guard(self.root, staged_only=True)
+        self.assertTrue(res_ign["ok"], res_ign)
+
+        # 4) Brand-new >max_file_kb file NOT in ignore list -> blocking violation!
+        self._put("Data/NewBig/new.json", json.dumps({"pad": "w" * 12000}))
+        subprocess.run(["git", "add", "Data/NewBig/new.json"], cwd=self.root, check=True, capture_output=True)
+        res_new = run_guard(self.root, staged_only=True)
+        self.assertFalse(res_new["ok"])
+        self.assertIn(("Data/NewBig/new.json", "max_file_kb"), {(v["path"], v["rule"]) for v in res_new["violations"]})
+
 
 if __name__ == "__main__":
     unittest.main()

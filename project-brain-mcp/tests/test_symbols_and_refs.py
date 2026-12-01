@@ -730,6 +730,94 @@ class SymbolsAndRefsTests(unittest.TestCase):
         self.assertEqual(f_refs["count"], 1)
         self.assertEqual(f_refs["references"][0]["ref_kind"], "call")
 
+    def test_v080_csharp_cross_namespace_refs_and_shader_extensions(self):
+        from project_brain.briefing import search_code
+
+        self._put(
+            "Assets/Suite/VelvetSkinPresetStore.cs",
+            "namespace VelvetSkinSuite.Editor {\n"
+            "    public struct StudioLightSettings {\n"
+            "        public float Intensity;\n"
+            "    }\n"
+            "    public static class VelvetSkinPresetStore {\n"
+            "        public static StudioLightSettings DefaultLight;\n"
+            "        public static void ApplyPreset(StudioLightSettings settings) {\n"
+            "        }\n"
+            "    }\n"
+            "}\n",
+        )
+        self._put(
+            "Assets/Suite/VelvetSkinInspector.cs",
+            "using VelvetSkinSuite.Editor;\n"
+            "namespace lilToon {\n"
+            "    public class VelvetSkinInspector {\n"
+            "        private StudioLightSettings _cached;\n"
+            "        public void DrawInspector(StudioLightSettings cfg) {\n"
+            "            VelvetSkinPresetStore.ApplyPreset(cfg);\n"
+            "            _cached = VelvetSkinPresetStore.DefaultLight;\n"
+            "        }\n"
+            "    }\n"
+            "}\n",
+        )
+        self._put(
+            "Assets/Suite/Shaders/VelvetSkin.hlsl",
+            "float4 EvalVelvetSkin(float3 n) {\n"
+            "    return float4(_VelvetStrength, _SoftContactRadius, 0, 1);\n"
+            "}\n",
+        )
+        self._put(
+            "Assets/Suite/Shaders/VelvetBlock.lilblock",
+            "_VelvetStrength (\"Velvet Strength\", Range(0, 1)) = 0.5\n",
+        )
+        self._put(
+            "Assets/Suite/Shaders/Custom.myshader",
+            "_VelvetStrength = 1.0;\n",
+        )
+
+        # Cross-namespace static class & struct type references must be found with high confidence!
+        r_store = find_references(self.root, "VelvetSkinPresetStore", definition_file="Assets/Suite/VelvetSkinPresetStore.cs")
+        self.assertTrue(
+            any(
+                r["file_path"] == "Assets/Suite/VelvetSkinInspector.cs"
+                and r["caller"] == "lilToon.VelvetSkinInspector.DrawInspector"
+                and r["confidence"] == "high"
+                for r in r_store["references"]
+            ),
+            r_store,
+        )
+        r_struct = find_references(self.root, "StudioLightSettings", definition_file="Assets/Suite/VelvetSkinPresetStore.cs")
+        self.assertTrue(
+            any(
+                r["file_path"] == "Assets/Suite/VelvetSkinInspector.cs"
+                and r["confidence"] == "high"
+                for r in r_struct["references"]
+            ),
+            r_struct,
+        )
+        r_method = find_references(self.root, "ApplyPreset", definition_file="Assets/Suite/VelvetSkinPresetStore.cs")
+        self.assertTrue(
+            any(
+                r["file_path"] == "Assets/Suite/VelvetSkinInspector.cs"
+                and r["confidence"] == "high"
+                for r in r_method["references"]
+            ),
+            r_method,
+        )
+
+        # Default shader extensions (.hlsl, .lilblock) are indexed and searchable with comma-separated lang filter!
+        sc_shader = search_code(self.root, "_VelvetStrength", lang="hlsl,lilblock")
+        shader_hits = {(m["file_path"], m["caller"]) for m in sc_shader["matches"]}
+        self.assertIn(("Assets/Suite/Shaders/VelvetSkin.hlsl", "EvalVelvetSkin"), shader_hits)
+        self.assertIn(("Assets/Suite/Shaders/VelvetBlock.lilblock", "<module>"), shader_hits)
+
+        # Custom index.extra_extensions enables non-default text extensions without overriding defaults
+        cfg_path = self.root / ".project-brain.json"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg.setdefault("index", {})["extra_extensions"] = [".myshader"]
+        cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        sc_custom = search_code(self.root, "_VelvetStrength", lang="myshader")
+        self.assertEqual([m["file_path"] for m in sc_custom["matches"]], ["Assets/Suite/Shaders/Custom.myshader"])
+
 
 if __name__ == "__main__":
     unittest.main()

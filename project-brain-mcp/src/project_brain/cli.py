@@ -29,6 +29,7 @@ from project_brain.config import (
     validate_config,
 )
 from project_brain.guard import audit_health, run_guard
+from project_brain.handoff import clear_handoff, list_handoffs, load_handoff, save_handoff
 from project_brain.indexer import build_or_update_index
 from project_brain.init_wizard import init_project
 from project_brain.mcp_server import serve_stdio
@@ -158,6 +159,32 @@ def main(argv: list[str] | None = None) -> int:
     pr = cl_sub.add_parser("release", help="Release claim by exact ID")
     pr.add_argument("--owner", required=True)
     pr.add_argument("--claim-id", required=True)
+
+    p_ho = sub.add_parser("handoff", help="Save, load, list, or clear structured compaction handoff checkpoints")
+    ho_sub = p_ho.add_subparsers(dest="ho_cmd", required=True)
+    p_hs = ho_sub.add_parser("save", help="Save a handoff checkpoint")
+    p_hs.add_argument("--slot", default="default")
+    p_hs.add_argument("--goal", default="")
+    p_hs.add_argument("--verified", action="append", default=[])
+    p_hs.add_argument("--in-progress", action="append", default=[], dest="in_progress")
+    p_hs.add_argument("--dead-end", action="append", default=[], dest="dead_ends")
+    p_hs.add_argument("--next", action="append", default=[], dest="next_steps")
+    p_hs.add_argument("--constraint", action="append", default=[], dest="constraints")
+    p_hs.add_argument("--file", action="append", default=[], dest="files")
+    p_hs.add_argument("--note", default="")
+    p_hs.add_argument("--no-git", action="store_true")
+
+    p_hl = ho_sub.add_parser("load", help="Load a handoff checkpoint")
+    p_hl.add_argument("--slot", default="default")
+    p_hl.add_argument("--fallback-default", action="store_true")
+    p_hl.add_argument("--live-git", action="store_true")
+    p_hl.add_argument("--json", action="store_true")
+
+    p_hls = ho_sub.add_parser("list", help="List saved handoff slots")
+    p_hls.add_argument("--limit", type=int, default=20)
+
+    p_hc = ho_sub.add_parser("clear", help="Clear a saved handoff slot")
+    p_hc.add_argument("--slot", default="default")
 
     p_st = sub.add_parser("status", help="Show config health, doc tiers, and active coordination")
     p_st.add_argument("--json", action="store_true")
@@ -310,6 +337,45 @@ def main(argv: list[str] | None = None) -> int:
                 res = release_claim(root, owner=args.owner, claim_id=args.claim_id)
                 _print_json(res)
                 return 0 if res["ok"] else 1
+
+        if args.cmd == "handoff":
+            if args.ho_cmd == "save":
+                _print_json(
+                    save_handoff(
+                        root,
+                        slot=args.slot,
+                        goal=args.goal,
+                        verified=args.verified,
+                        in_progress=args.in_progress,
+                        dead_ends=args.dead_ends,
+                        next_steps=args.next_steps,
+                        constraints=args.constraints,
+                        files=args.files,
+                        note=args.note,
+                        include_git=not args.no_git,
+                    )
+                )
+                return 0
+            if args.ho_cmd == "load":
+                res = load_handoff(
+                    root,
+                    slot=args.slot,
+                    fallback_default=args.fallback_default,
+                    include_live_git=args.live_git,
+                )
+                if args.json:
+                    _print_json(res)
+                elif res["found"]:
+                    print(res["markdown"])
+                else:
+                    print(f"(no handoff found for slot '{res['slot']}')")
+                return 0
+            if args.ho_cmd == "list":
+                _print_json(list_handoffs(root, limit=args.limit))
+                return 0
+            if args.ho_cmd == "clear":
+                _print_json(clear_handoff(root, slot=args.slot))
+                return 0
 
         if args.cmd == "status":
             health = audit_health(root)

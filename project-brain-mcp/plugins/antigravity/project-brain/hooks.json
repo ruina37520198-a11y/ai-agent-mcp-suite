@@ -1,0 +1,12 @@
+{
+  "project-brain-compaction-guard": {
+    "enabled": true,
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python -B hooks/agy_compaction_hook.py",
+        "timeout": 5
+      }
+    ]
+  }
+}

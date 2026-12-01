@@ -1017,6 +1017,34 @@ def _find_references_in_conn(
                 tuple(sorted(barrel_files)),
             ).fetchall():
                 importing_files.add(er2["src_file"])
+        # C# cross-namespace `using <Namespace>;` & same-namespace sibling resolution
+        cs_def_files = [f for f in def_files if f.casefold().endswith(".cs")]
+        if cs_def_files:
+            cs_marks = ",".join("?" for _ in cs_def_files)
+            cs_namespaces: set[str] = set()
+            for row_ns in conn.execute(
+                f"SELECT DISTINCT title FROM files WHERE lang='cs' AND path IN ({cs_marks})",
+                tuple(sorted(cs_def_files)),
+            ).fetchall():
+                ns_val = str(row_ns["title"] or "").strip()
+                if ns_val and not ns_val.casefold().endswith(".cs"):
+                    cs_namespaces.add(ns_val)
+            for dq in def_quals:
+                if "." in dq:
+                    cs_namespaces.add(dq.rsplit(".", 1)[0])
+            if cs_namespaces:
+                ns_list = sorted(cs_namespaces)
+                ns_marks = ",".join("?" for _ in ns_list)
+                for er_cs in conn.execute(
+                    f"SELECT DISTINCT src_file FROM edges WHERE kind='using' AND dst_target IN ({ns_marks})",
+                    tuple(ns_list),
+                ).fetchall():
+                    importing_files.add(er_cs["src_file"])
+                for sib_cs in conn.execute(
+                    f"SELECT DISTINCT path FROM files WHERE lang='cs' AND title IN ({ns_marks})",
+                    tuple(ns_list),
+                ).fetchall():
+                    importing_files.add(sib_cs["path"])
 
     ref_clauses = ["target_name=?"]
     ref_params: list[Any] = [leaf]
@@ -1273,9 +1301,14 @@ def search_code(
             clauses.append("(path=? OR path LIKE ?)")
             params.extend([rel_scope, f"{rel_scope}/%"])
         if lang.strip():
-            norm_lang = lang.strip().lstrip(".").casefold()
-            clauses.append("lang=?")
-            params.append(norm_lang)
+            langs = [part.strip().lstrip(".").casefold() for part in lang.split(",") if part.strip()]
+            if len(langs) == 1:
+                clauses.append("lang=?")
+                params.append(langs[0])
+            elif langs:
+                l_marks = ",".join("?" for _ in langs)
+                clauses.append(f"lang IN ({l_marks})")
+                params.extend(langs)
         candidate_paths = [
             str(r["path"])
             for r in conn.execute(
