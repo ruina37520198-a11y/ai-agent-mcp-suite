@@ -321,8 +321,12 @@ def evaluate_pre_invocation(payload: dict[str, Any], *, now_ts: float | None = N
     if root is None or not raw_transcript:
         return {}
 
+    # Guardrail: every conversation MUST have a unique conversationId and its own fixed slot.
+    # Never read/write the shared "default" slot from the hook so concurrent conversations cannot mix.
     now = time.time() if now_ts is None else float(now_ts)
     conv_id = str(payload.get("conversationId") or "").strip()
+    if not conv_id:
+        return {}
     slot = _slot_from_conversation_id(conv_id)
     handoffs_dir = _resolve_handoffs_dir(root)
     state_path = handoffs_dir / f".hook_state_{slot}.json"
@@ -366,24 +370,41 @@ def evaluate_pre_invocation(payload: dict[str, Any], *, now_ts: float | None = N
     last_seen_ckpt = int(state.get("last_seen_checkpoint_step", -1))
     effective_ckpt = last_seen_ckpt
 
-    # Transition 1: A NEW CHECKPOINT just occurred -> auto-restore this conversation's saved handoff.
+    # Transition 1: A NEW CHECKPOINT just occurred -> auto-restore ONLY this conversation's manual handoff.
+    # Never inject empty auto_fallback snapshots or unrelated workspace Live Git State (which pollute
+    # Antigravity's native <CONTEXT_SUMMARY> and can mislead cross-repo conversations).
     if tail_ckpt is not None and tail_ckpt > last_seen_ckpt:
         state["last_seen_checkpoint_step"] = int(tail_ckpt)
         state["learned_thresholds"] = learned
         handoff = _read_json(handoff_path)
-        if handoff and str(handoff.get("saved_at") or "") != str(state.get("last_injected_saved_at") or ""):
-            state["last_injected_saved_at"] = str(handoff.get("saved_at") or "")
+        owner_conv = str(handoff.get("conversation_id") or "").strip() if handoff else ""
+        owner_slot = str(handoff.get("slot") or slot).strip() if handoff else ""
+        is_valid_manual = (
+            handoff is not None
+            and handoff.get("kind") == "manual"
+            and owner_slot == slot
+            and (not owner_conv or owner_conv == conv_id)
+            and any(
+                handoff.get(k)
+                for k in ("goal", "verified", "in_progress", "dead_ends", "next_steps", "constraints", "files", "note")
+            )
+        )
+        saved_at = str(handoff.get("saved_at") or "") if handoff else ""
+        if is_valid_manual and saved_at != str(state.get("last_injected_saved_at") or ""):
+            state["last_injected_saved_at"] = saved_at
             _atomic_write_json(state_path, state)
-            live_git = _capture_git_snapshot_lazy(root)
-            md = _format_handoff_markdown(handoff, live_git=live_git or None)
+            md = _format_handoff_markdown(handoff, live_git=None)
             sys_msg = (
-                "[Project Brain Post-Compaction Recovery]\n"
-                "Context compaction just occurred. Treat the structured handoff below as your authoritative "
-                "working state for this conversation (verify against live git state if anything shifted):\n\n"
+                f"[Project Brain Post-Compaction Recovery — Supplemental Notes for Slot `{slot}`]\n"
+                f"These structured notes were saved BEFORE compaction (at {saved_at}) exclusively for THIS conversation.\n"
+                f"Reconciliation rules:\n"
+                f"- Antigravity's <CONTEXT_SUMMARY> may include newer actions completed AFTER {saved_at}; "
+                f"reconcile both and NEVER redo work already completed in <CONTEXT_SUMMARY>.\n"
+                f"- Use these notes primarily to preserve exact file paths, verified facts, dead ends (do not retry), "
+                f"and user constraints for this conversation.\n\n"
                 f"{md}"
             )
-            badge = "Project Brain：偵測到剛完成上下文壓縮，已自動接回本對話的結構化交接快照。"
-            return _inject_step(sys_msg, badge)
+            return _inject_step(sys_msg)
         _atomic_write_json(state_path, state)
         return {}
 
@@ -420,9 +441,12 @@ def evaluate_pre_invocation(payload: dict[str, Any], *, now_ts: float | None = N
                 f"Active prompt context is ~{pct}% ({prompt_tokens:,} / ~{threshold:,} tokens). "
                 f"Compaction will trigger soon and drop working details.\n"
                 f"Do NOT defer: in THIS turn (parallel with your next tool call or right before replying), "
-                f"save a concise structured handoff via `call_mcp_tool` (no schema read needed):\n"
+                f"save a concise structured handoff via `call_mcp_tool` (no schema read needed).\n"
+                f"IMPORTANT: Keep `slot`, `conversation_id`, `root`, and `include_git: false` EXACTLY as shown below "
+                f"(never use `default` or invent another slot name — `{slot}` is fixed exclusively to THIS conversation):\n"
                 f"  ServerName=\"project-brain\", ToolName=\"brain_handoff\", Arguments={{\n"
-                f"    \"action\": \"save\", \"slot\": \"{slot}\", \"root\": \"{root_str}\",\n"
+                f"    \"action\": \"save\", \"slot\": \"{slot}\", \"conversation_id\": \"{conv_id}\",\n"
+                f"    \"root\": \"{root_str}\", \"include_git\": false,\n"
                 f"    \"goal\": \"<active goal & scope>\",\n"
                 f"    \"verified\": [\"<tested/confirmed facts or edits>\"],\n"
                 f"    \"in_progress\": [\"<unverified work or blockers>\"],\n"
@@ -431,13 +455,13 @@ def evaluate_pre_invocation(payload: dict[str, Any], *, now_ts: float | None = N
                 f"    \"constraints\": [\"<user rules/redlines>\"],\n"
                 f"    \"files\": [\"<key repo-relative paths>\"]\n"
                 f"  }}\n"
-                f"This snapshot will be auto-restored into your very first turn after compaction."
+                f"This snapshot will be attached as supplemental notes on your first turn after compaction."
             )
-            badge = f"Project Brain：上下文已達約 {pct}% 壓縮預警水位，已要求代理本輪先寫入結構化交接快照。"
-            return _inject_step(sys_msg, badge)
+            return _inject_step(sys_msg)
         return {}
 
-    # Transition 3: Very close to compaction without a fresh manual save -> quietly persist objective fallback.
+    # Transition 3: Very close to compaction without a fresh manual save -> quietly persist audit fallback
+    # (never injected over Antigravity's native <CONTEXT_SUMMARY>, and never calls git).
     if prompt_tokens >= int(threshold * fallback_ratio) and state.get("fallback_after_checkpoint_step") != effective_ckpt:
         state["fallback_after_checkpoint_step"] = effective_ckpt
         state["learned_thresholds"] = learned
@@ -457,6 +481,7 @@ def evaluate_pre_invocation(payload: dict[str, Any], *, now_ts: float | None = N
             fallback_record = {
                 "schema_version": 1,
                 "slot": slot,
+                "conversation_id": conv_id,
                 "kind": "auto_fallback",
                 "saved_at": _now_iso(),
                 "goal": f"Auto-captured before compaction; latest user input: {last_input}" if last_input else "Auto-captured objective repo state before compaction.",
@@ -466,8 +491,8 @@ def evaluate_pre_invocation(payload: dict[str, Any], *, now_ts: float | None = N
                 "next_steps": ["Review live git status and resume the latest user request."],
                 "constraints": [],
                 "files": [],
-                "note": "Automatic fallback snapshot written because no manual handoff was saved before compaction.",
-                "git_snapshot": _capture_git_snapshot_lazy(root),
+                "note": "Automatic fallback snapshot written because no manual handoff was saved before compaction (audit-only; not auto-injected).",
+                "git_snapshot": {},
                 "active_claims": _capture_claims_lazy(root),
             }
             _atomic_write_json(handoff_path, fallback_record)

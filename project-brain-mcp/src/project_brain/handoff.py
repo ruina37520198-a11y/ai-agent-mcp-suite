@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 from typing import Any
 
 from project_brain import BrainError
@@ -87,21 +88,46 @@ def _clean_list(values: Any, max_items: int = _MAX_LIST_ITEMS, max_chars: int = 
 
 
 def capture_git_snapshot(root: Path, timeout_sec: float = 2.0) -> dict[str, Any]:
-    """Capture a lightweight, bounded git branch/status/diff-stat snapshot (fail-safe)."""
+    """Capture a lightweight, bounded git branch/status/diff-stat snapshot (fail-safe, non-hanging on Windows)."""
     def _run(args: list[str]) -> str:
+        proc: subprocess.Popen[bytes] | None = None
         try:
-            proc = subprocess.run(
-                ["git", "-C", str(root), *args],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout_sec,
-            )
-            if proc.returncode != 0:
-                return ""
-            return proc.stdout.strip()
+            kwargs: dict[str, Any] = {
+                "stdin": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+            }
+            if os.name == "nt":
+                kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+            # Redirect stdout to a temporary file instead of a PIPE so a spawned grandchild
+            # (e.g. git fsmonitor) inheriting handles can NEVER hang wait()/communicate() past timeout_sec.
+            with tempfile.TemporaryFile() as out_fh:
+                proc = subprocess.Popen(
+                    ["git", "--no-optional-locks", "-C", str(root), *args],
+                    stdout=out_fh,
+                    **kwargs,
+                )
+                try:
+                    rc = proc.wait(timeout=timeout_sec)
+                except subprocess.TimeoutExpired:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    try:
+                        proc.wait(timeout=0.5)
+                    except Exception:
+                        pass
+                    return ""
+                if rc != 0:
+                    return ""
+                out_fh.seek(0)
+                return out_fh.read(65536).decode("utf-8", errors="replace").strip()
         except Exception:
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
             return ""
 
     branch = _run(["rev-parse", "--abbrev-ref", "HEAD"])
@@ -169,12 +195,14 @@ def save_handoff(
     files: list[str] | str | None = None,
     note: str = "",
     kind: str = "manual",
-    include_git: bool = True,
+    include_git: bool = False,
     checkpoint_step: int | None = None,
+    conversation_id: str = "",
 ) -> dict[str, Any]:
     """Save a structured, size-bounded handoff checkpoint for this repository and slot."""
     safe_slot = sanitize_slot(slot)
     clean_kind = "auto_fallback" if str(kind).strip() == "auto_fallback" else "manual"
+    clean_conv_id = _clean_text(conversation_id, 128)
     record: dict[str, Any] = {
         "schema_version": 1,
         "slot": safe_slot,
@@ -191,6 +219,8 @@ def save_handoff(
         "git_snapshot": capture_git_snapshot(root) if include_git else {},
         "active_claims": _capture_active_claims(root),
     }
+    if clean_conv_id:
+        record["conversation_id"] = clean_conv_id
     if checkpoint_step is not None:
         record["checkpoint_step"] = int(checkpoint_step)
 

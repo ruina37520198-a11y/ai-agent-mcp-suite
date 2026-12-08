@@ -295,7 +295,7 @@ _BASE_TOOLS = [
     },
     {
         "name": "brain_handoff",
-        "description": "Save, load, list, or clear a compact per-session structured handoff checkpoint (goal, verified facts, dead ends, next steps, constraints, plus automatic git/claims snapshot) to survive context compaction or cross-session handovers.",
+        "description": "Save, load, list, or clear a compact per-conversation structured handoff checkpoint (goal, verified facts, dead ends, next steps, constraints) to survive context compaction or cross-session handovers. Always use each conversation's own fixed slot (e.g. conv-xxxxxxxxxx from Pre-Compaction Notice) so concurrent conversations never mix or overwrite each other.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -308,7 +308,11 @@ _BASE_TOOLS = [
                 "slot": {
                     "type": "string",
                     "default": "default",
-                    "description": "Per-conversation or task slot name (e.g. conv-xxxxxxxxxx or 'default').",
+                    "description": "Fixed per-conversation slot name (e.g. conv-xxxxxxxxxx; never share 'default' across concurrent conversations).",
+                },
+                "conversation_id": {
+                    "type": "string",
+                    "description": "Optional owning conversation ID stored for strict per-conversation ownership verification on post-compaction recovery.",
                 },
                 "goal": {"type": "string", "description": "Active goal and hard scope boundaries (for save)."},
                 "verified": {"type": "array", "items": {"type": "string"}, "description": "Completed and verified edits/tests/facts (for save)."},
@@ -318,7 +322,7 @@ _BASE_TOOLS = [
                 "constraints": {"type": "array", "items": {"type": "string"}, "description": "User preferences, formatting rules, or safety redlines (for save)."},
                 "files": {"type": "array", "items": {"type": "string"}, "description": "Key repo-relative file paths touched or under investigation (for save)."},
                 "note": {"type": "string", "description": "Optional brief extra note (for save)."},
-                "include_git": {"type": "boolean", "default": True, "description": "Attach automatic git branch/status/diff-stat snapshot on save."},
+                "include_git": {"type": "boolean", "default": False, "description": "Optionally attach git branch/status/diff-stat snapshot on save (default False for fast pure-JSON write and to avoid cross-repo dirty noise)."},
                 "fallback_default": {"type": "boolean", "default": False, "description": "On load, fall back to 'default' slot if requested slot is missing."},
                 "include_live_git": {"type": "boolean", "default": False, "description": "On load, also capture current live git status alongside saved snapshot."},
                 "limit": {"type": "integer", "default": 20, "description": "Maximum slots to return on list."},
@@ -609,7 +613,8 @@ def _dispatch_tool(root: Path, db_path: Path | None, name: str, args: dict[str, 
                 constraints=args.get("constraints"),
                 files=args.get("files"),
                 note=str(args.get("note") or ""),
-                include_git=bool(args.get("include_git", True)),
+                include_git=bool(args.get("include_git", False)),
+                conversation_id=str(args.get("conversation_id") or ""),
             )
         if action == "load":
             return load_handoff(

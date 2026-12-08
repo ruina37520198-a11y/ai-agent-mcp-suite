@@ -201,6 +201,8 @@ class HandoffAndHookTests(unittest.TestCase):
         self.assertNotIn("metadata", r_warn["injectSteps"][0]["systemMessage"])
         msg_warn = r_warn["injectSteps"][0]["systemMessage"]["systemMessage"]
         self.assertIn(slot_a, msg_warn)
+        self.assertIn(conv_a, msg_warn)
+        self.assertIn('"include_git": false', msg_warn)
         self.assertIn("brain_handoff", msg_warn)
 
         # 4. Next turn still above 82% -> MUST NOT spam a second warning!
@@ -208,16 +210,19 @@ class HandoffAndHookTests(unittest.TestCase):
         _write_transcript(transcript, entries)
         self.assertEqual(self.agy_hook.evaluate_pre_invocation(payload), {})
 
-        # 5. AI saves structured manual handoff via project_brain.handoff.
+        # 5. AI saves structured manual handoff via project_brain.handoff (defaults to include_git=False).
         save_handoff(
             self.root,
             slot=slot_a,
+            conversation_id=conv_a,
             goal="Finish compaction guard cleanly",
             verified=["Hook fast path verified"],
             dead_ends=["Avoid sqlite on PreInvocation"],
             next_steps=["Run unittest suite"],
-            include_git=False,
         )
+        saved_a = load_handoff(self.root, slot=slot_a)["handoff"]
+        self.assertEqual(saved_a.get("conversation_id"), conv_a)
+        self.assertEqual(saved_a.get("git_snapshot"), {})
 
         # 6. Hits 95% -> fallback MUST NOT overwrite the fresh manual handoff!
         entries.append({"step_index": 250, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high", "input_tokens": 6000, "cache_read_tokens": 485000})
@@ -235,6 +240,10 @@ class HandoffAndHookTests(unittest.TestCase):
         self.assertNotIn("metadata", r_post["injectSteps"][0]["systemMessage"])
         msg_post = r_post["injectSteps"][0]["systemMessage"]["systemMessage"]
         self.assertIn("Post-Compaction Recovery", msg_post)
+        self.assertIn("Supplemental Notes", msg_post)
+        self.assertIn("NEVER redo work already completed", msg_post)
+        self.assertNotIn("authoritative working state", msg_post)
+        self.assertNotIn("Live Git State", msg_post)
         self.assertEqual(self.agy_hook._default_threshold_for_model("claude-opus-5-5-high"), 800_000)
         self.assertEqual(self.agy_hook._default_threshold_for_model("claude-3-7-sonnet"), 180_000)
         self.assertIn("Finish compaction guard cleanly", msg_post)
@@ -300,7 +309,31 @@ class HandoffAndHookTests(unittest.TestCase):
         fb = load_handoff(self.root, slot=slot_c)
         self.assertTrue(fb["found"])
         self.assertEqual(fb["handoff"]["kind"], "auto_fallback")
+        self.assertEqual(fb["handoff"]["conversation_id"], conv_c)
+        self.assertEqual(fb["handoff"]["git_snapshot"], {})
         self.assertIn("Fix payment timeout race", fb["handoff"]["goal"])
+
+        # Compaction after auto_fallback ONLY -> MUST NOT inject empty auto_fallback over <CONTEXT_SUMMARY>!
+        entries.append({"step_index": 50, "type": "CHECKPOINT", "input_tokens": 3000, "cache_read_tokens": 175000, "created_at": "2026-12-01T05:00:00Z"})
+        _write_transcript(transcript, entries)
+        self.assertEqual(self.agy_hook.evaluate_pre_invocation(payload), {})
+
+        # Cross-conversation ownership mismatch MUST NEVER be injected into another conversation!
+        save_handoff(
+            self.root,
+            slot=slot_c,
+            conversation_id="other-conversation-id-do-not-mix",
+            goal="Someone else's task",
+        )
+        entries.append({"step_index": 60, "type": "CHECKPOINT", "input_tokens": 3000, "cache_read_tokens": 175000, "created_at": "2026-12-01T06:00:00Z"})
+        _write_transcript(transcript, entries)
+        self.assertEqual(self.agy_hook.evaluate_pre_invocation(payload), {})
+
+        # Missing conversationId MUST fail-closed (never touch shared "default" slot).
+        self.assertEqual(
+            self.agy_hook.evaluate_pre_invocation({**payload, "conversationId": ""}),
+            {},
+        )
 
         # Subprocess fail-open check on malformed stdin + real hook command execution from plugin root.
         plugin_dir = ROOT / "plugins" / "antigravity" / "project-brain"
