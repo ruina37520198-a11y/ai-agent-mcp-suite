@@ -96,6 +96,8 @@ def _default_threshold_for_model(model: str) -> int:
         except ValueError:
             pass
     m = (model or "").lower()
+    if any(tok in m for tok in ("claude-opus-5-5", "claude-sonnet-5-5", "claude-5")):
+        return 800_000
     if "claude" in m:
         return 180_000
     if any(tok in m for tok in ("gpt", "o1", "o3", "o4", "codex")):
@@ -292,15 +294,18 @@ def _format_handoff_markdown(record: dict[str, Any], live_git: dict[str, Any] | 
     return "\n".join(lines)
 
 
-def _inject_step(system_text: str, user_markdown: str) -> dict[str, Any]:
+def _inject_step(system_text: str, user_markdown: str = "") -> dict[str, Any]:
+    # NOTE: Intentionally omit `metadata` (e.g., `user_markdown`): Antigravity
+    # language_server.exe (v2.38.0) panics in `utils.ScrubInternalFields`
+    # (`proto_utils.go:34`: `type mismatch: cannot convert string to message`)
+    # whenever `systemMessage.metadata` is a non-empty map<string, string>,
+    # silently dropping the entire hook response.
+    _ = user_markdown
     return {
         "injectSteps": [
             {
                 "systemMessage": {
                     "systemMessage": system_text,
-                    "metadata": {
-                        "user_markdown": user_markdown,
-                    },
                 }
             }
         ]

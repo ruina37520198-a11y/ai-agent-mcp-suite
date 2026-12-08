@@ -198,6 +198,7 @@ class HandoffAndHookTests(unittest.TestCase):
         _write_transcript(transcript, entries)
         r_warn = self.agy_hook.evaluate_pre_invocation(payload)
         self.assertIn("injectSteps", r_warn)
+        self.assertNotIn("metadata", r_warn["injectSteps"][0]["systemMessage"])
         msg_warn = r_warn["injectSteps"][0]["systemMessage"]["systemMessage"]
         self.assertIn(slot_a, msg_warn)
         self.assertIn("brain_handoff", msg_warn)
@@ -231,8 +232,11 @@ class HandoffAndHookTests(unittest.TestCase):
         _write_transcript(transcript, entries)
         r_post = self.agy_hook.evaluate_pre_invocation(payload)
         self.assertIn("injectSteps", r_post)
+        self.assertNotIn("metadata", r_post["injectSteps"][0]["systemMessage"])
         msg_post = r_post["injectSteps"][0]["systemMessage"]["systemMessage"]
         self.assertIn("Post-Compaction Recovery", msg_post)
+        self.assertEqual(self.agy_hook._default_threshold_for_model("claude-opus-5-5-high"), 800_000)
+        self.assertEqual(self.agy_hook._default_threshold_for_model("claude-3-7-sonnet"), 180_000)
         self.assertIn("Finish compaction guard cleanly", msg_post)
         self.assertIn("Avoid sqlite on PreInvocation", msg_post)
 
